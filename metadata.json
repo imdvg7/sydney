@@ -1,0 +1,6 @@
+{
+  "name": "Bhagavad Gita Mindfulness NLP Notebooks",
+  "description": "Data preprocessing, multi-label transformer training, Mindfulness Index, and SHAP/Attention explainability notebooks for Bhagavad Gita translations.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
