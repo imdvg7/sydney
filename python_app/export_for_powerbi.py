@@ -14,18 +14,22 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from predict_utils import (
-    APP_DIR,
+from config import (
+    DEFAULT_THRESHOLD,
     LABEL_COLS,
-    NOTEBOOK_ARTIFACTS_DIR,
+    NOTEBOOK_OUTPUT_ROOT,
+    POWERBI_EXPORT_DIR,
+    find_dataset_csv,
+)
+from predict_utils import (
     SIMPLE_METRICS_PATH,
     compute_mindfulness_index,
     get_polarity,
     load_simple_model,
 )
-from train_simple import find_dataset_csv
 
-EXPORT_DIR = APP_DIR / "powerbi_exports"
+NOTEBOOK_ARTIFACTS_DIR = NOTEBOOK_OUTPUT_ROOT
+EXPORT_DIR = POWERBI_EXPORT_DIR
 EXPORT_DIR.mkdir(parents=True, exist_ok=True)
 
 
@@ -46,7 +50,7 @@ def export_all_powerbi_tables() -> dict[str, Path]:
     pred_rows = []
     for idx, row in df.iterrows():
         probs = {col: round(float(probs_matrix[idx, i]), 4) for i, col in enumerate(LABEL_COLS)}
-        active = [col for col, p in probs.items() if p >= 0.50]
+        active = [col for col, p in probs.items() if p >= DEFAULT_THRESHOLD]
         polarity, vader = get_polarity(row["Sentence"])
         record = {
             "Sentence_ID": idx + 1,

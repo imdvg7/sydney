@@ -18,9 +18,9 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
+from config import ACTIVE_ENV_FILE, DATASET_FILE_NAME, DEFAULT_THRESHOLD, LABEL_COLS
 from export_for_powerbi import EXPORT_DIR, export_all_powerbi_tables
 from predict_utils import (
-    LABEL_COLS,
     NOTEBOOK_ARTIFACTS_DIR,
     SIMPLE_METRICS_PATH,
     list_available_notebook_models,
@@ -104,8 +104,17 @@ model_options = ["Simple Baseline (TF-IDF + LogisticReg)"] + [
 with st.sidebar:
     st.header("Settings")
     selected_model = st.selectbox("Model", model_options)
-    threshold = st.slider("Prediction Threshold", min_value=0.30, max_value=0.70, value=0.50, step=0.05)
+    threshold = st.slider(
+        "Prediction Threshold",
+        min_value=0.30,
+        max_value=0.70,
+        value=float(DEFAULT_THRESHOLD),
+        step=0.05,
+    )
     st.divider()
+    st.caption(f"Dataset (.env): `{DATASET_FILE_NAME}`")
+    if ACTIVE_ENV_FILE is not None:
+        st.caption(f"Config loaded: `{ACTIVE_ENV_FILE.name}`")
     st.markdown(
         "**How it works:**\n"
         "1. Enter any sentence or Gita verse.\n"

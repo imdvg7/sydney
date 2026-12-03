@@ -19,23 +19,17 @@ try:
 except ImportError:
     _VADER = None
 
-LABEL_COLS = [
-    "Equanimity",
-    "Devotion",
-    "Knowledge",
-    "Meditation",
-    "Action without attachment",
-    "Self awareness",
-    "Satva",
-    "Righteous action",
-    "Divine consciousness",
-    "Purity",
-]
+from config import (
+    APP_DIR,
+    DEFAULT_THRESHOLD,
+    LABEL_COLS,
+    NOTEBOOK_OUTPUT_ROOT,
+    SIMPLE_MODEL_DIR,
+)
 
-APP_DIR = Path(__file__).resolve().parent
-SIMPLE_MODEL_PATH = APP_DIR / "saved_simple_model" / "simple_model.pkl"
-SIMPLE_METRICS_PATH = APP_DIR / "saved_simple_model" / "simple_metrics.json"
-NOTEBOOK_ARTIFACTS_DIR = APP_DIR.parent / "notebooks" / "artifacts"
+SIMPLE_MODEL_PATH = SIMPLE_MODEL_DIR / "simple_model.pkl"
+SIMPLE_METRICS_PATH = SIMPLE_MODEL_DIR / "simple_metrics.json"
+NOTEBOOK_ARTIFACTS_DIR = NOTEBOOK_OUTPUT_ROOT
 
 
 def get_polarity(sentence: str) -> tuple[str, float]:

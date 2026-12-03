@@ -21,39 +21,15 @@ from sklearn.model_selection import train_test_split
 from sklearn.multiclass import OneVsRestClassifier
 from sklearn.pipeline import Pipeline
 
-# 10 binary mindfulness dimensions from the CSV
-LABEL_COLS = [
-    "Equanimity",
-    "Devotion",
-    "Knowledge",
-    "Meditation",
-    "Action without attachment",
-    "Self awareness",
-    "Satva",
-    "Righteous action",
-    "Divine consciousness",
-    "Purity",
-]
+from config import (
+    LABEL_COLS,
+    RANDOM_SEED,
+    SIMPLE_MODEL_DIR,
+    find_dataset_csv,
+)
 
-APP_DIR = Path(__file__).resolve().parent
-OUTPUT_DIR = APP_DIR / "saved_simple_model"
+OUTPUT_DIR = SIMPLE_MODEL_DIR
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-
-
-def find_dataset_csv() -> Path:
-    """Locate BhagwadgeetaPrj1_76b48c73.csv automatically."""
-    candidates = [
-        APP_DIR.parent / "public" / "assets" / "aistudio" / "BhagwadgeetaPrj1_76b48c73.csv",
-        APP_DIR / "BhagwadgeetaPrj1_76b48c73.csv",
-        Path("BhagwadgeetaPrj1_76b48c73.csv"),
-    ]
-    for path in candidates:
-        if path.exists():
-            return path
-    raise FileNotFoundError(
-        "Could not find BhagwadgeetaPrj1_76b48c73.csv. "
-        "Place it inside python_app/ or run from the project root."
-    )
 
 
 def evaluate_split(y_true: np.ndarray, y_pred: np.ndarray) -> dict:
@@ -83,12 +59,14 @@ def main():
 
     # Remove exact duplicate sentences so train and test stay clean
     df = df.drop_duplicates(subset=["Sentence"]).reset_index(drop=True)
-    X = df["Sentence"].values
-    y = df[LABEL_COLS].astype(int).values
+
+    # Convert explicitly to NumPy arrays (avoids pandas 3.0 ArrowStringArray error in train_test_split)
+    X = df["Sentence"].to_numpy(dtype=object)
+    y = df[LABEL_COLS].to_numpy(dtype=int)
 
     # Simple 80% Train / 20% Test split
     X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=0.20, random_state=42
+        X, y, test_size=0.20, random_state=RANDOM_SEED
     )
 
     # Clean 2-step pipeline: TF-IDF word features -> 10 binary Logistic Regressions

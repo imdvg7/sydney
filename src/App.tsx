@@ -46,8 +46,8 @@ export default function App() {
         </ul>
 
         <p className="text-xs text-stone-500 font-mono">
-          Dataset path: public/assets/aistudio/BhagwadgeetaPrj1_76b48c73.csv · Dependencies:
-          notebooks/requirements.txt
+          Dataset path (.env): python_app/files/demofile.csv · Dependencies:
+          notebooks/requirements.txt &amp; python_app/requirements.txt
         </p>
       </div>
     </main>

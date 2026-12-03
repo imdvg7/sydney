@@ -6,6 +6,7 @@ scikit-learn>=1.4.0
 matplotlib>=3.8.0
 joblib>=1.3.0
 vaderSentiment>=3.3.2
+python-dotenv>=1.0.0
 
 # Optional (only needed if loading saved PyTorch/DeBERTa/BERT checkpoints or parquet files from notebooks/artifacts/)
 # torch>=2.2.0

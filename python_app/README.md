@@ -6,7 +6,10 @@ This folder is completely separate from `/notebooks/` and contains 4 small, easy
 
 | File | Purpose |
 |---|---|
-| `train_simple.py` | Trains a fast (~3 sec) TF-IDF + Logistic Regression multi-label baseline on `BhagwadgeetaPrj1_76b48c73.csv` and saves `saved_simple_model/simple_model.pkl`. |
+| `../.env` / `../.env.example` | Shared project constants (`dataset_file_name`, `dataset_file_path`, output folders) used by **both** `python_app/` and `notebooks/`. Falls back to `.env.example` automatically right after `git clone`. |
+| `config.py` | Lightweight `.env` loader so changing `dataset_file_name` or `dataset_file_path` once updates every script and notebook. |
+| `files/demofile.csv` | Input 10-label mindfulness dataset CSV placed inside `python_app/files/`. |
+| `train_simple.py` | Trains a fast (~3 sec) TF-IDF + Logistic Regression multi-label baseline on the `.env` dataset and saves `saved_simple_model/simple_model.pkl`. |
 | `predict_utils.py` | Runs predictions, computes the scalar **Mindfulness Index (0–100)**, extracts top influential words, and optionally loads fine-tuned BERT/RoBERTa/DeBERTa checkpoints from `notebooks/artifacts/saved_models/`. |
 | `export_for_powerbi.py` | Generates flat, Power-BI-ready CSV tables inside `python_app/powerbi_exports/`. |
 | `app.py` | Simple 3-tab Streamlit UI (Analyze Sentence, Model Results, Power BI Export). |

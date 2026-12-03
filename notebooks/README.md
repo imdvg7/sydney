@@ -5,7 +5,7 @@ Three modular Jupyter notebooks covering data preprocessing, multi-label transfo
 ## Notebook Execution Order
 
 1. **`01_data_preprocessing_and_eda.ipynb`**
-   - Audits `BhagwadgeetaPrj1_76b48c73.csv` (1,111 rows, 10 binary mindfulness labels + `Total Values`) and optional holdout `test_dataset.csv`.
+   - Audits `demofile.csv` (1,111 rows, 10 binary mindfulness labels + `Total Values`) and optional holdout `test_dataset.csv`.
    - Removes exact duplicate sentences and eliminates train/test leakage before splitting.
    - Creates stratified 80/20 Train/Val splits via `MultilabelStratifiedKFold` and computes inverse-frequency positive class weights.
    - Generates **Fig 2A** (10×10 label co-occurrence & correlation heatmap).
@@ -36,4 +36,4 @@ pip install -r notebooks/requirements.txt
 jupyter lab notebooks/
 ```
 
-Set `OUTPUT_ROOT` in the top configuration cell of each notebook if you want model checkpoints and cached artifacts written to your secondary SSD (e.g., `D:/gita_mindfulness_artifacts`).
+All three notebooks automatically read shared constants (`dataset_file_name`, `dataset_file_path`, `notebook_output_root`, `deberta_checkpoint`, `mindfulness_alpha`) from the root `.env` file (falling back to `.env.example` right after `git clone`). Edit `notebook_output_root` in `.env` if you want model checkpoints and cached artifacts written to your secondary SSD (e.g., `D:/gita_mindfulness_artifacts`).
