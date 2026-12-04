@@ -31,6 +31,7 @@ from config import (
     MINDFULNESS_ALPHA,
     NOTEBOOK_OUTPUT_ROOT,
     SIMPLE_MODEL_DIR,
+    ensure_writable_hf_cache,
     get_transformer_models_dir,
     get_transformer_params,
 )
@@ -115,19 +116,22 @@ def load_trained_transformer(model_key: str) -> dict:
         build_transformer_classifier,
         clear_vram,
         load_safe_tokenizer,
+        resolve_torch_device,
         safe_torch_load,
     )
 
+    ensure_writable_hf_cache()
     clear_vram()
     t_dir = get_transformer_models_dir()
     bundle_dir = t_dir / model_key
     meta = json.loads((bundle_dir / "bundle_meta.json").read_text(encoding="utf-8"))
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = resolve_torch_device(get_transformer_params().get("transformer_device", "auto"))
 
     if model_key == "sbert":
         from sentence_transformers import SentenceTransformer
 
-        encoder = SentenceTransformer(meta["checkpoint"], device=str(device))
+        sbert_cache = str(ensure_writable_hf_cache() / "sentence_transformers")
+        encoder = SentenceTransformer(meta["checkpoint"], device=str(device), cache_folder=sbert_cache)
         mlp = build_sbert_mlp_head(
             in_dim=int(meta.get("embed_dim", 384)),
             hidden_dim=int(meta.get("hidden_dim", 256)),
@@ -441,3 +445,112 @@ def predict_with_notebook_transformer(sentence: str, run_key: str) -> dict:
         "device": device,
     }
     return predict_with_loaded_transformer(sentence, loaded_bundle, threshold_override=None)
+
+
+# ------------------------------------------------------------------
+# 4. Batch CSV Prediction Helper (for Tab 1 `verse` CSV Upload)
+# ------------------------------------------------------------------
+def predict_batch_sentences(
+    sentences: list[str],
+    kind: str,
+    bundle: dict,
+    threshold_override: float | None = DEFAULT_THRESHOLD,
+    batch_size: int = 32,
+    progress_callback=None,
+) -> tuple[list[dict], str]:
+    """
+    Score a list of sentences/verses in clean batches using any loaded model
+    ('transformer' or 'classical'). Returns (structured_rows, model_display_name).
+    """
+    clean_sents = [str(s).strip() for s in sentences]
+    n_total = len(clean_sents)
+    if n_total == 0:
+        return [], "Unknown"
+
+    alpha = float(get_transformer_params().get("mindfulness_alpha", MINDFULNESS_ALPHA))
+    sbert_sims_matrix = None
+
+    if kind == "transformer":
+        import torch
+
+        meta = bundle["meta"]
+        labels = meta["label_cols"]
+        device = bundle["device"]
+        model_name = f"{meta['display_name']} ({meta['checkpoint']})"
+        saved_thresholds = meta.get("thresholds", {})
+
+        if bundle["kind"] == "sbert":
+            encoder = bundle["encoder"]
+            mlp = bundle["mlp"]
+            anchors = bundle.get("anchors")
+            if progress_callback:
+                progress_callback(0.3, f"Encoding {n_total} verses with SBERT...")
+            embs = encoder.encode(clean_sents, normalize_embeddings=True, batch_size=batch_size, show_progress_bar=False)
+            with torch.no_grad():
+                probs_matrix = torch.sigmoid(
+                    mlp(torch.tensor(embs, dtype=torch.float32, device=device))
+                ).cpu().numpy()
+            if anchors is not None:
+                sbert_sims_matrix = np.clip(embs @ anchors.T, 0.0, 1.0)
+            if progress_callback:
+                progress_callback(0.85, "Computing Mindfulness Index & Polarity...")
+        else:
+            model = bundle["model"]
+            tokenizer = bundle["tokenizer"]
+            max_len = int(meta.get("max_length", 128))
+            all_probs = []
+            for start in range(0, n_total, batch_size):
+                batch_txt = clean_sents[start : start + batch_size]
+                enc = tokenizer(batch_txt, truncation=True, max_length=max_len, padding=True, return_tensors="pt")
+                enc = {k: v.to(device) for k, v in enc.items()}
+                with torch.no_grad():
+                    logits = model(**enc, output_attentions=False)["logits"]
+                    all_probs.append(torch.sigmoid(logits).float().cpu().numpy())
+                if progress_callback:
+                    done = min(start + batch_size, n_total)
+                    progress_callback(0.85 * (done / n_total), f"Scoring verses ({done}/{n_total})...")
+            probs_matrix = np.vstack(all_probs)
+    else:
+        pipeline = bundle["pipeline"]
+        labels = bundle.get("label_cols", LABEL_COLS)
+        model_name = bundle.get("display_name", "Logistic Regression")
+        saved_thresholds = {}
+        if progress_callback:
+            progress_callback(0.4, f"Scoring {n_total} verses with {model_name}...")
+        probs_matrix = pipeline.predict_proba(clean_sents)
+
+    rows = []
+    for idx, text in enumerate(clean_sents):
+        probs = {col: round(float(probs_matrix[idx, i]), 4) for i, col in enumerate(labels)}
+        s_sim = (
+            {col: round(float(sbert_sims_matrix[idx, i]), 4) for i, col in enumerate(labels)}
+            if sbert_sims_matrix is not None
+            else None
+        )
+        if threshold_override is not None:
+            active = [col for col, p in probs.items() if p >= threshold_override]
+        else:
+            active = [col for col, p in probs.items() if p >= float(saved_thresholds.get(col, 0.50))]
+
+        top_label = max(probs, key=probs.get)
+        polarity, vader = get_polarity(text)
+        mi_score = compute_mindfulness_index(probs, sbert_sim=s_sim, alpha=alpha)
+
+        row_dict = {
+            "Row": idx + 1,
+            "Verse": text,
+            "Model": model_name,
+            "Mindfulness_Index": mi_score,
+            "Polarity": polarity,
+            "VADER_Score": vader,
+            "Top_Dimension": top_label,
+            "Active_Values": len(active),
+            "Predicted_Labels": ", ".join(active) if active else "None",
+        }
+        for col in labels:
+            row_dict[f"Prob_{col}"] = probs[col]
+        rows.append(row_dict)
+
+    if progress_callback:
+        progress_callback(1.0, f"Completed scoring {n_total} verses!")
+    return rows, model_name

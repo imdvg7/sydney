@@ -151,14 +151,29 @@ def safe_torch_load(path: Path, map_location):
         return torch.load(path, map_location=map_location)
 
 
+def resolve_torch_device(requested: str = "auto"):
+    """Resolve PyTorch device ('auto' uses CUDA GPU if available, otherwise CPU; 'cpu' forces CPU)."""
+    import torch
+
+    req = (requested or "auto").strip().lower()
+    if req == "cpu":
+        return torch.device("cpu")
+    if req == "cuda":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
 def load_safe_tokenizer(checkpoint_or_dir):
-    """Load tokenizer safely (falls back to slow tokenizer if SentencePiece fast conversion fails)."""
+    """Load tokenizer safely using a guaranteed-writable Hugging Face cache folder."""
+    cache_dir = str(ensure_writable_hf_cache() / "hub")
     from transformers import AutoTokenizer
 
+    is_local = Path(str(checkpoint_or_dir)).exists()
+    kwargs = {} if is_local else {"cache_dir": cache_dir}
     try:
-        return AutoTokenizer.from_pretrained(checkpoint_or_dir)
+        return AutoTokenizer.from_pretrained(checkpoint_or_dir, **kwargs)
     except Exception:
-        return AutoTokenizer.from_pretrained(checkpoint_or_dir, use_fast=False)
+        return AutoTokenizer.from_pretrained(checkpoint_or_dir, use_fast=False, **kwargs)
 
 
 def clear_vram():
@@ -179,6 +194,7 @@ def build_transformer_classifier(
     eager_attention: bool = False,
 ):
     """Instantiate a clean PyTorch multi-label wrapper around BERT / RoBERTa / DeBERTa."""
+    cache_dir = str(ensure_writable_hf_cache() / "hub")
     import torch.nn as nn
     from transformers import AutoConfig, AutoModel
 
@@ -187,9 +203,9 @@ def build_transformer_classifier(
             super().__init__()
             self.checkpoint = checkpoint
             self.pool_strategy = pool_strategy
-            self.config = AutoConfig.from_pretrained(checkpoint)
+            self.config = AutoConfig.from_pretrained(checkpoint, cache_dir=cache_dir)
 
-            load_kwargs = {"config": self.config}
+            load_kwargs = {"config": self.config, "cache_dir": cache_dir}
             if eager_attention:
                 load_kwargs["attn_implementation"] = "eager"
 
@@ -577,7 +593,8 @@ def _train_sbert_model(
         step_cb(f"SBERT: Encoding sentences with {checkpoint}...")
 
     t_start = time.perf_counter()
-    encoder = SentenceTransformer(checkpoint, device=str(device))
+    sbert_cache = str(ensure_writable_hf_cache() / "sentence_transformers")
+    encoder = SentenceTransformer(checkpoint, device=str(device), cache_folder=sbert_cache)
 
     X_train_emb = encoder.encode(X_train, normalize_embeddings=True, show_progress_bar=False)
     X_val_emb = encoder.encode(X_val, normalize_embeddings=True, show_progress_bar=False)
@@ -753,6 +770,7 @@ def train_all_transformers(
 
     import torch
 
+    ensure_writable_hf_cache()
     params = get_transformer_params()
     keys_to_train = selected_keys or ["bert", "roberta", "deberta", "sbert"]
     seed = int(params["random_seed"])
@@ -763,7 +781,7 @@ def train_all_transformers(
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = resolve_torch_device(params.get("transformer_device", "auto"))
     use_fp16 = bool(params["transformer_fp16"]) and device.type == "cuda"
 
     out_dir = get_transformer_models_dir()
@@ -833,9 +851,10 @@ def train_all_transformers(
     # Keep consistent ordering BERT -> RoBERTa -> DeBERTa -> SBERT
     ordered_models = {k: results_models[k] for k in ["bert", "roberta", "deberta", "sbert"] if k in results_models}
 
+    device_label = dev_info.get("gpu_name") if device.type == "cuda" and dev_info.get("gpu_name") else "CPU"
     summary_payload = {
         "trained_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "device": dev_info.get("gpu_name") or str(device).upper(),
+        "device": device_label,
         "fp16_used": use_fp16,
         "dataset_path": str(csv_path),
         "total_clean_rows": int(len(df)),

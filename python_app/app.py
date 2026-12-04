@@ -21,7 +21,9 @@ import streamlit as st
 
 from config import (
     ACTIVE_ENV_FILE,
+    HF_CACHE_DIR,
     LABEL_COLS,
+    ensure_writable_hf_cache,
     find_dataset_csv,
     get_training_params,
     get_transformer_params,
@@ -36,6 +38,7 @@ from predict_utils import (
     list_trained_transformer_models,
     load_trained_model,
     load_trained_transformer,
+    predict_batch_sentences,
     predict_with_loaded_transformer,
     predict_with_notebook_transformer,
     predict_with_simple_model,
@@ -120,6 +123,33 @@ def plot_radar_chart(probs: dict[str, float], sbert_sim: dict[str, float] | None
     ax.tick_params(axis="x", pad=10)
     ax.set_ylim(0, 1.0)
     ax.set_title("Mindfulness Profile Radar", fontweight="bold", pad=18)
+    plt.tight_layout()
+    return fig
+
+
+def plot_batch_distribution_and_polarity(batch_df: pd.DataFrame):
+    """Side-by-side Mindfulness Index histogram and Sentiment Polarity breakdown for CSV batch results."""
+    fig, axes = plt.subplots(1, 2, figsize=(11.5, 4.0))
+
+    # Left: Mindfulness Index distribution
+    mi_vals = batch_df["Mindfulness_Index"].astype(float).values
+    axes[0].hist(mi_vals, bins=min(15, max(5, len(mi_vals) // 3)), color="#2b5c8f", edgecolor="white", alpha=0.9)
+    axes[0].axvline(float(np.mean(mi_vals)), color="#c2413a", linestyle="--", linewidth=1.4, label=f"Mean = {np.mean(mi_vals):.1f}")
+    axes[0].set_title("Mindfulness Index Distribution (Uploaded CSV)", fontweight="bold")
+    axes[0].set_xlabel("Mindfulness Index (0–100)")
+    axes[0].set_ylabel("Number of Verses")
+    axes[0].legend()
+
+    # Right: Polarity counts
+    pol_order = ["Positive", "Neutral", "Negative"]
+    pol_counts = [int((batch_df["Polarity"] == p).sum()) for p in pol_order]
+    bars = axes[1].bar(pol_order, pol_counts, color=["#2e7d5b", "#94a3b8", "#c2413a"], width=0.55)
+    axes[1].set_title("Sentiment Polarity Breakdown", fontweight="bold")
+    axes[1].set_ylabel("Number of Verses")
+    for bar, cnt in zip(bars, pol_counts):
+        axes[1].text(bar.get_x() + bar.get_width() / 2, bar.get_height() + max(pol_counts) * 0.02 + 0.1, str(cnt), ha="center", fontsize=9)
+    axes[1].set_ylim(0, max(pol_counts) * 1.18 + 1)
+
     plt.tight_layout()
     return fig
 
@@ -448,108 +478,277 @@ tab1, tab2, tab3, tab4 = st.tabs([
 ])
 
 # ==================================================================
-# TAB 1: LIVE SENTENCE INPUT & VISUALIZATION
+# TAB 1: LIVE SENTENCE INPUT OR BATCH CSV UPLOAD (`verse` COLUMN)
 # ==================================================================
 with tab1:
-    sample_choice = st.selectbox("Pick a sample sentence (or choose Custom input):", list(SAMPLE_SENTENCES.keys()))
-    default_text = SAMPLE_SENTENCES[sample_choice]
-
-    sentence = st.text_area(
-        "Enter a sentence or Bhagavad Gita verse:",
-        value=default_text,
-        height=100,
-        placeholder="Type or paste a sentence here...",
+    input_mode = st.radio(
+        "Input Mode:",
+        options=["Single Sentence", "Batch CSV Upload (verse column)"],
+        horizontal=True,
     )
 
-    if st.button("Analyze Sentence", type="primary"):
-        if not sentence.strip():
-            st.warning("Please enter a sentence first.")
-        else:
-            kind, model_key = model_registry[selected_model_label]
-            with st.spinner(f"Running {selected_model_label}..."):
-                if kind == "transformer":
-                    loaded = get_cached_transformer(model_key)
-                    thr_arg = threshold if use_custom_threshold else None
-                    result = predict_with_loaded_transformer(sentence.strip(), loaded, threshold_override=thr_arg)
-                elif kind == "notebook":
-                    result = predict_with_notebook_transformer(sentence.strip(), model_key)
-                else:
-                    bundle = get_cached_classical(model_key)
-                    result = predict_with_simple_model(sentence.strip(), bundle, threshold=threshold)
+    if input_mode == "Single Sentence":
+        sample_choice = st.selectbox("Pick a sample sentence (or choose Custom input):", list(SAMPLE_SENTENCES.keys()))
+        default_text = SAMPLE_SENTENCES[sample_choice]
 
-            log_row = {
-                "Sentence": result["sentence"],
-                "Model": result["model_used"],
-                "Mindfulness_Index": result["mindfulness_index"],
-                "Polarity": result["polarity"],
-                "Top_Dimension": result["top_label"],
-                "Predicted_Labels": ", ".join(result["active_labels"]) or "None",
-                **{f"Prob_{k}": v for k, v in result["probabilities"].items()},
-            }
-            st.session_state["history"].append(log_row)
+        sentence = st.text_area(
+            "Enter a sentence or Bhagavad Gita verse:",
+            value=default_text,
+            height=100,
+            placeholder="Type or paste a sentence here...",
+        )
 
-            c1, c2, c3, c4 = st.columns(4)
-            c1.metric("Mindfulness Index", f"{result['mindfulness_index']:.1f} / 100")
-            c2.metric("Top Dimension", result["top_label"])
-            c3.metric("Sentiment Polarity", f"{result['polarity']} ({result['vader_compound']:+.2f})")
-            c4.metric("Active Values", str(len(result["active_labels"])))
-
-            if result["active_labels"]:
-                st.success(f"**Detected Mindfulness Values ({result['model_used']}):** " + "  |  ".join(result["active_labels"]))
+        if st.button("Analyze Sentence", type="primary"):
+            if not sentence.strip():
+                st.warning("Please enter a sentence first.")
             else:
-                st.info("No dimension exceeded the threshold. Try lowering the threshold in the sidebar.")
+                kind, model_key = model_registry[selected_model_label]
+                with st.spinner(f"Running {selected_model_label}..."):
+                    if kind == "transformer":
+                        loaded = get_cached_transformer(model_key)
+                        thr_arg = threshold if use_custom_threshold else None
+                        result = predict_with_loaded_transformer(sentence.strip(), loaded, threshold_override=thr_arg)
+                    elif kind == "notebook":
+                        result = predict_with_notebook_transformer(sentence.strip(), model_key)
+                    else:
+                        bundle = get_cached_classical(model_key)
+                        result = predict_with_simple_model(sentence.strip(), bundle, threshold=threshold)
 
-            col_left, col_right = st.columns([1.2, 1.0])
-            with col_left:
-                st.pyplot(plot_horizontal_bars(result["probabilities"], threshold))
-            with col_right:
-                st.pyplot(plot_radar_chart(result["probabilities"], sbert_sim=result.get("sbert_alignment")))
+                log_row = {
+                    "Sentence": result["sentence"],
+                    "Model": result["model_used"],
+                    "Mindfulness_Index": result["mindfulness_index"],
+                    "Polarity": result["polarity"],
+                    "Top_Dimension": result["top_label"],
+                    "Predicted_Labels": ", ".join(result["active_labels"]) or "None",
+                    **{f"Prob_{k}": v for k, v in result["probabilities"].items()},
+                }
+                st.session_state["history"].append(log_row)
 
-            if result["top_words"]:
-                st.subheader(f"Top Influential Words for '{result['top_label']}'")
-                words_df = pd.DataFrame(
-                    result["top_words"],
-                    columns=["Word / Phrase", result.get("explain_metric", "Score")],
-                )
-                st.dataframe(words_df, use_container_width=True, hide_index=True)
+                c1, c2, c3, c4 = st.columns(4)
+                c1.metric("Mindfulness Index", f"{result['mindfulness_index']:.1f} / 100")
+                c2.metric("Top Dimension", result["top_label"])
+                c3.metric("Sentiment Polarity", f"{result['polarity']} ({result['vader_compound']:+.2f})")
+                c4.metric("Active Values", str(len(result["active_labels"])))
 
-    # Side-by-side live comparison across all trained BERT models on the current sentence
-    if len(trained_transformers) >= 2 and sentence.strip():
-        with st.expander("Compare All Trained BERT Models on This Sentence"):
-            if st.button("Run All Trained BERT Models Side-by-Side"):
-                comp_rows = []
-                prog = st.progress(0.0, text="Comparing models...")
-                for i, (t_key, t_name) in enumerate(trained_transformers, start=1):
-                    prog.progress(i / len(trained_transformers), text=f"Scoring with {t_name}...")
-                    loaded = get_cached_transformer(t_key)
-                    res = predict_with_loaded_transformer(
-                        sentence.strip(), loaded, threshold_override=threshold if use_custom_threshold else None
+                if result["active_labels"]:
+                    st.success(f"**Detected Mindfulness Values ({result['model_used']}):** " + "  |  ".join(result["active_labels"]))
+                else:
+                    st.info("No dimension exceeded the threshold. Try lowering the threshold in the sidebar.")
+
+                col_left, col_right = st.columns([1.2, 1.0])
+                with col_left:
+                    st.pyplot(plot_horizontal_bars(result["probabilities"], threshold))
+                with col_right:
+                    st.pyplot(plot_radar_chart(result["probabilities"], sbert_sim=result.get("sbert_alignment")))
+
+                if result["top_words"]:
+                    st.subheader(f"Top Influential Words for '{result['top_label']}'")
+                    words_df = pd.DataFrame(
+                        result["top_words"],
+                        columns=["Word / Phrase", result.get("explain_metric", "Score")],
                     )
-                    comp_rows.append({
-                        "Model": t_name,
-                        "Mindfulness Index": res["mindfulness_index"],
-                        "Top Dimension": res["top_label"],
-                        "Top Prob": res["probabilities"][res["top_label"]],
-                        "Active Labels": ", ".join(res["active_labels"]) or "None",
-                    })
-                prog.empty()
-                st.dataframe(pd.DataFrame(comp_rows), use_container_width=True, hide_index=True)
+                    st.dataframe(words_df, use_container_width=True, hide_index=True)
 
-    if st.session_state["history"]:
-        st.divider()
-        st.subheader("Analyzed Sentences History (Current Session)")
-        hist_df = pd.DataFrame(st.session_state["history"])
-        st.dataframe(
-            hist_df[["Sentence", "Model", "Mindfulness_Index", "Polarity", "Top_Dimension", "Predicted_Labels"]],
-            use_container_width=True,
-            hide_index=True,
-        )
-        st.download_button(
-            "Download Session History as CSV (for Power BI)",
-            data=hist_df.to_csv(index=False).encode("utf-8"),
-            file_name="custom_analyzed_sentences.csv",
-            mime="text/csv",
-        )
+        # Side-by-side live comparison across all trained BERT models on the current sentence
+        if len(trained_transformers) >= 2 and sentence.strip():
+            with st.expander("Compare All Trained BERT Models on This Sentence"):
+                if st.button("Run All Trained BERT Models Side-by-Side"):
+                    comp_rows = []
+                    prog = st.progress(0.0, text="Comparing models...")
+                    for i, (t_key, t_name) in enumerate(trained_transformers, start=1):
+                        prog.progress(i / len(trained_transformers), text=f"Scoring with {t_name}...")
+                        loaded = get_cached_transformer(t_key)
+                        res = predict_with_loaded_transformer(
+                            sentence.strip(), loaded, threshold_override=threshold if use_custom_threshold else None
+                        )
+                        comp_rows.append({
+                            "Model": t_name,
+                            "Mindfulness Index": res["mindfulness_index"],
+                            "Top Dimension": res["top_label"],
+                            "Top Prob": res["probabilities"][res["top_label"]],
+                            "Active Labels": ", ".join(res["active_labels"]) or "None",
+                        })
+                    prog.empty()
+                    st.dataframe(pd.DataFrame(comp_rows), use_container_width=True, hide_index=True)
+
+        if st.session_state["history"]:
+            st.divider()
+            st.subheader("Analyzed Sentences History (Current Session)")
+            hist_df = pd.DataFrame(st.session_state["history"])
+            st.dataframe(
+                hist_df[["Sentence", "Model", "Mindfulness_Index", "Polarity", "Top_Dimension", "Predicted_Labels"]],
+                use_container_width=True,
+                hide_index=True,
+            )
+            st.download_button(
+                "Download Session History as CSV (for Power BI)",
+                data=hist_df.to_csv(index=False).encode("utf-8"),
+                file_name="custom_analyzed_sentences.csv",
+                mime="text/csv",
+            )
+
+    else:
+        st.markdown("Upload a `.csv` file with a **`verse`** column (or select any text column) to score all sentences in bulk, view structured tables & charts, and download the output CSV.")
+        uploaded_csv = st.file_uploader("Upload CSV file with verses/sentences:", type=["csv"], key="batch_csv_uploader")
+
+        if uploaded_csv is not None:
+            try:
+                in_df = pd.read_csv(uploaded_csv, encoding="utf-8-sig")
+            except Exception:
+                uploaded_csv.seek(0)
+                in_df = pd.read_csv(uploaded_csv)
+
+            if in_df.empty:
+                st.warning("Uploaded CSV is empty.")
+            else:
+                cols_list = in_df.columns.tolist()
+                # Auto-select column named 'verse' (case-insensitive), else 'clean_text' / 'sentence' / 'text'
+                preferred_names = ["verse", "verses", "clean_text", "sentence", "sentences", "text"]
+                default_col_idx = 0
+                for pref in preferred_names:
+                    match_idx = next((i for i, c in enumerate(cols_list) if str(c).strip().lower() == pref), None)
+                    if match_idx is not None:
+                        default_col_idx = match_idx
+                        break
+
+                col_sel, col_info = st.columns([1.2, 1.8])
+                text_col = col_sel.selectbox("Column containing verses / sentences:", options=cols_list, index=default_col_idx)
+                valid_verses = in_df[text_col].dropna().astype(str).str.strip()
+                valid_verses = valid_verses[valid_verses.str.len() > 0].tolist()
+                col_info.info(f"Found **{len(valid_verses)}** non-empty verses in column **`{text_col}`**.")
+
+                with st.expander("Preview Uploaded CSV (First 5 Rows)"):
+                    st.dataframe(in_df.head(5), use_container_width=True, hide_index=True)
+
+                if st.button("Analyze CSV Verses", type="primary", key="run_batch_csv_btn"):
+                    if not valid_verses:
+                        st.warning(f"No non-empty text found in column `{text_col}`.")
+                    else:
+                        kind, model_key = model_registry[selected_model_label]
+                        prog_batch = st.progress(0.0, text=f"Loading {selected_model_label}...")
+                        try:
+                            if kind == "transformer":
+                                loaded = get_cached_transformer(model_key)
+                                thr_arg = threshold if use_custom_threshold else None
+                                rows_out, used_name = predict_batch_sentences(
+                                    valid_verses,
+                                    kind="transformer",
+                                    bundle=loaded,
+                                    threshold_override=thr_arg,
+                                    progress_callback=lambda f, m: prog_batch.progress(max(0.0, min(1.0, f)), text=m),
+                                )
+                            elif kind == "notebook":
+                                rows_out = []
+                                used_name = selected_model_label
+                                for idx_v, v_txt in enumerate(valid_verses, start=1):
+                                    prog_batch.progress(idx_v / len(valid_verses), text=f"Scoring verse {idx_v}/{len(valid_verses)}...")
+                                    r_v = predict_with_notebook_transformer(v_txt, model_key)
+                                    used_name = r_v["model_used"]
+                                    rows_out.append({
+                                        "Row": idx_v,
+                                        "Verse": v_txt,
+                                        "Model": used_name,
+                                        "Mindfulness_Index": r_v["mindfulness_index"],
+                                        "Polarity": r_v["polarity"],
+                                        "VADER_Score": r_v["vader_compound"],
+                                        "Top_Dimension": r_v["top_label"],
+                                        "Active_Values": len(r_v["active_labels"]),
+                                        "Predicted_Labels": ", ".join(r_v["active_labels"]) or "None",
+                                        **{f"Prob_{k}": v for k, v in r_v["probabilities"].items()},
+                                    })
+                            else:
+                                bundle = get_cached_classical(model_key)
+                                rows_out, used_name = predict_batch_sentences(
+                                    valid_verses,
+                                    kind="classical",
+                                    bundle=bundle,
+                                    threshold_override=threshold,
+                                    progress_callback=lambda f, m: prog_batch.progress(max(0.0, min(1.0, f)), text=m),
+                                )
+                            prog_batch.empty()
+                            st.session_state["batch_csv_result"] = {
+                                "df": pd.DataFrame(rows_out),
+                                "model_name": used_name,
+                                "threshold": threshold,
+                                "source_file": uploaded_csv.name,
+                            }
+                        except Exception as exc:
+                            prog_batch.empty()
+                            st.error(f"Batch CSV analysis failed: {exc}")
+
+        # Render persisted Batch CSV results (structured table + CSV download + charts + verse drill-down)
+        if "batch_csv_result" in st.session_state:
+            batch_res = st.session_state["batch_csv_result"]
+            out_df = batch_res["df"]
+            batch_thr = batch_res["threshold"]
+
+            st.divider()
+            st.subheader(f"Batch Analysis Results — `{batch_res['source_file']}` ({batch_res['model_name']})")
+
+            # Top KPI Summary Row
+            avg_mi = float(out_df["Mindfulness_Index"].mean())
+            dominant_dim = out_df["Top_Dimension"].value_counts().idxmax()
+            pos_pct = 100.0 * float((out_df["Polarity"] == "Positive").mean())
+
+            b1, b2, b3, b4 = st.columns(4)
+            b1.metric("Verses Analyzed", str(len(out_df)))
+            b2.metric("Avg Mindfulness Index", f"{avg_mi:.1f} / 100")
+            b3.metric("Most Common Top Value", dominant_dim)
+            b4.metric("Positive Polarity", f"{pos_pct:.1f}%")
+
+            # Structured Output Table + 1-Click CSV Download
+            st.markdown("#### Structured Results Table")
+            summary_cols = [
+                "Row", "Verse", "Mindfulness_Index", "Polarity", "VADER_Score",
+                "Top_Dimension", "Active_Values", "Predicted_Labels",
+            ]
+            st.dataframe(out_df[summary_cols], use_container_width=True, hide_index=True)
+
+            dl_col1, dl_col2 = st.columns([1.4, 2.0])
+            dl_col1.download_button(
+                "Download Full Output CSV (with all 10 Probabilities)",
+                data=out_df.to_csv(index=False).encode("utf-8"),
+                file_name=f"analyzed_{batch_res['source_file']}",
+                mime="text/csv",
+                type="primary",
+                key="download_batch_csv_btn",
+            )
+            with st.expander("View Full Table Including All 10 Dimension Probabilities"):
+                st.dataframe(out_df, use_container_width=True, hide_index=True)
+
+            # Aggregate Charts across all uploaded verses
+            st.markdown("#### Aggregate Mindfulness Visualizations")
+            avg_probs = {col: round(float(out_df[f"Prob_{col}"].mean()), 4) for col in LABEL_COLS if f"Prob_{col}" in out_df.columns}
+            ch_l, ch_r = st.columns([1.2, 1.0])
+            with ch_l:
+                st.pyplot(plot_horizontal_bars(avg_probs, batch_thr))
+            with ch_r:
+                st.pyplot(plot_radar_chart(avg_probs))
+
+            st.pyplot(plot_batch_distribution_and_polarity(out_df))
+
+            # Individual Verse Drill-Down Inspector
+            st.markdown("#### Inspect Individual Verse from Uploaded CSV")
+            row_idx = st.selectbox(
+                "Pick a verse to inspect its individual chart:",
+                options=list(range(len(out_df))),
+                format_func=lambda i: f"Row {out_df.iloc[i]['Row']}: {str(out_df.iloc[i]['Verse'])[:95]}",
+                key="batch_verse_inspector",
+            )
+            sel_row = out_df.iloc[row_idx]
+            sel_probs = {col: float(sel_row[f"Prob_{col}"]) for col in LABEL_COLS if f"Prob_{col}" in out_df.columns}
+            st.caption(
+                f"**Verse:** {sel_row['Verse']}  \n"
+                f"**Mindfulness Index:** `{sel_row['Mindfulness_Index']:.1f} / 100` · "
+                f"**Polarity:** `{sel_row['Polarity']} ({sel_row['VADER_Score']:+.2f})` · "
+                f"**Predicted Labels:** `{sel_row['Predicted_Labels']}`"
+            )
+            d_l, d_r = st.columns([1.2, 1.0])
+            with d_l:
+                st.pyplot(plot_horizontal_bars(sel_probs, batch_thr))
+            with d_r:
+                st.pyplot(plot_radar_chart(sel_probs))
 
 # ==================================================================
 # TAB 2: TRAIN MODELS (BERT / RoBERTa / DeBERTa / SBERT -> `.env`)
@@ -582,11 +781,23 @@ with tab2:
             st.error(str(exc))
 
     with st.form("train_bert_env_form"):
-        st.markdown("#### 1. Dataset & Split Settings (`.env`)")
+        st.markdown("#### 1. Dataset, Cache & Compute Device (`.env`)")
         c1, c2, c3 = st.columns(3)
         in_ds_name = c1.text_input("dataset_file_name", value=tr_params["dataset_file_name"])
         in_ds_path = c2.text_input("dataset_file_path", value=tr_params["dataset_file_path"])
         in_out_dir = c3.text_input("transformer_models_dir (checkpoints folder)", value=tr_params["transformer_models_dir"])
+
+        d1, d2 = st.columns([1.2, 2.0])
+        dev_opts = ["auto", "cpu", "cuda"]
+        in_device = d1.selectbox(
+            "transformer_device (auto = GPU if available, else CPU)",
+            options=dev_opts,
+            index=dev_opts.index(tr_params["transformer_device"]) if tr_params["transformer_device"] in dev_opts else 0,
+        )
+        in_hf_cache = d2.text_input(
+            "hf_cache_dir (writable Hugging Face cache folder — overrides read-only system HF_HOME)",
+            value=tr_params["hf_cache_dir"],
+        )
 
         c4, c5, c6, c7 = st.columns(4)
         in_test_size = c4.slider("train_test_size", 0.10, 0.35, float(tr_params["train_test_size"]), 0.05)
@@ -594,7 +805,7 @@ with tab2:
         in_threshold = c6.slider("default_threshold", 0.30, 0.70, float(tr_params["default_threshold"]), 0.05)
         in_alpha = c7.slider("mindfulness_alpha (MI weight)", 0.0, 1.0, float(tr_params["mindfulness_alpha"]), 0.05)
 
-        st.markdown("#### 2. BERT / RoBERTa / DeBERTa / SBERT Hyperparameters (RTX 2050 4 GB VRAM Tuned)")
+        st.markdown("#### 2. BERT / RoBERTa / DeBERTa / SBERT Hyperparameters (GPU 4GB VRAM / CPU Safe)")
         h1, h2, h3, h4 = st.columns(4)
         in_epochs = h1.number_input("transformer_epochs", min_value=1, max_value=12, value=int(tr_params["transformer_epochs"]), step=1)
         in_batch = h2.selectbox("transformer_batch_size", options=[4, 8, 16], index=[4, 8, 16].index(int(tr_params["transformer_batch_size"])) if int(tr_params["transformer_batch_size"]) in [4, 8, 16] else 1)
@@ -606,7 +817,7 @@ with tab2:
         cur_lr_str = f"{tr_params['transformer_lr']:.0e}".replace("e-0", "e-")
         in_lr = h5.selectbox("transformer_lr", options=lr_choices, index=lr_choices.index(cur_lr_str) if cur_lr_str in lr_choices else 1)
         in_sbert_ep = h6.number_input("sbert_mlp_epochs", min_value=10, max_value=120, value=int(tr_params["sbert_mlp_epochs"]), step=10)
-        in_fp16 = h7.checkbox("transformer_fp16 (4GB VRAM)", value=bool(tr_params["transformer_fp16"]))
+        in_fp16 = h7.checkbox("transformer_fp16 (GPU only; auto-off on CPU)", value=bool(tr_params["transformer_fp16"]))
         in_grad_ckpt = h8.checkbox("transformer_grad_ckpt", value=bool(tr_params["transformer_grad_ckpt"]))
 
         st.markdown("#### 3. Hugging Face Model Checkpoints (`.env`)")
@@ -644,6 +855,8 @@ with tab2:
             "dataset_file_name": in_ds_name.strip(),
             "dataset_file_path": in_ds_path.strip(),
             "transformer_models_dir": in_out_dir.strip(),
+            "transformer_device": in_device,
+            "hf_cache_dir": in_hf_cache.strip(),
             "train_test_size": f"{in_test_size:.2f}",
             "random_seed": str(int(in_seed)),
             "default_threshold": f"{in_threshold:.2f}",
@@ -663,7 +876,8 @@ with tab2:
             "tune_thresholds": "true" if in_tune_thr else "false",
         }
         saved_env_path = update_env_vars(env_updates)
-        st.success(f"Saved {len(env_updates)} parameters to `{saved_env_path}`.")
+        active_cache = ensure_writable_hf_cache()
+        st.success(f"Saved {len(env_updates)} parameters to `{saved_env_path}` (HF Cache: `{active_cache}`).")
 
         if train_bert_clicked:
             if not selected_t_keys:

@@ -4,8 +4,9 @@ Shared Configuration Loader for BOTH `python_app/` and `notebooks/`
 Reads constants from the single root `.env` file (and automatically falls back
 to `.env.example` right after `git clone` so everything runs out of the box).
 
-Also provides `update_env_vars()` so the Streamlit "Train Models" tab can write
-training parameters directly into `.env`, keeping `.env` the single source of truth.
+Also ensures Hugging Face cache paths are always writable (preventing
+`Permission denied: '/mnt/...'` errors when system HF_HOME points to a
+read-only mount).
 """
 
 import os
@@ -167,6 +168,52 @@ def resolve_project_path(raw_path: str) -> Path:
     return p if p.is_absolute() else (REPO_ROOT / p)
 
 
+def _is_dir_writable(path: Path) -> bool:
+    """Test whether a directory can be created and written to by the current user."""
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        probe = path / ".write_probe"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+
+
+def ensure_writable_hf_cache() -> Path:
+    """
+    Guarantee that Hugging Face cache environment variables point to a writable directory.
+    Prevents `[Errno 13] Permission denied` when system HF_HOME / HUGGINGFACE_HUB_CACHE
+    points to an unwritable drive (e.g. `/mnt/S/HuggingFace`).
+    """
+    configured = get_env("hf_cache_dir", "")
+    candidates: list[Path] = []
+    if configured:
+        candidates.append(resolve_project_path(configured))
+
+    existing_hf_home = os.environ.get("HF_HOME", "").strip()
+    if existing_hf_home:
+        candidates.append(Path(existing_hf_home))
+
+    # Safe local fallbacks (project-local folder first, then user home cache)
+    candidates.append(APP_DIR / "hf_cache")
+    candidates.append(Path.home() / ".cache" / "bhagavadgita_hf")
+
+    chosen = next((p for p in candidates if _is_dir_writable(p)), APP_DIR / "hf_cache")
+    hub_dir = chosen / "hub"
+    hub_dir.mkdir(parents=True, exist_ok=True)
+
+    # Override ALL Hugging Face cache vars so no stale read-only system env var interferes
+    os.environ["HF_HOME"] = str(chosen)
+    os.environ["HUGGINGFACE_HUB_CACHE"] = str(hub_dir)
+    os.environ["HF_HUB_CACHE"] = str(hub_dir)
+    os.environ["TRANSFORMERS_CACHE"] = str(hub_dir)
+    os.environ["SENTENCE_TRANSFORMERS_HOME"] = str(chosen / "sentence_transformers")
+    return chosen
+
+
+HF_CACHE_DIR = ensure_writable_hf_cache()
+
 # ------------------------------------------------------------------
 # Shared Constants (loaded from .env / .env.example)
 # ------------------------------------------------------------------
@@ -222,10 +269,15 @@ def get_transformer_params() -> dict:
     """Read live BERT / RoBERTa / DeBERTa / SBERT training parameters from `.env`."""
     load_project_env(override=True)
     ds_name = get_env("dataset_file_name", "demofile.csv")
+    dev_raw = get_env("transformer_device", "auto").lower()
+    if dev_raw not in {"auto", "cpu", "cuda"}:
+        dev_raw = "auto"
     return {
         "dataset_file_name": ds_name,
         "dataset_file_path": get_env("dataset_file_path", f"python_app/files/{ds_name}"),
         "transformer_models_dir": get_env("transformer_models_dir", "python_app/saved_transformer_models"),
+        "hf_cache_dir": get_env("hf_cache_dir", str(HF_CACHE_DIR)),
+        "transformer_device": dev_raw,
         "random_seed": int(get_env("random_seed", "42")),
         "default_threshold": float(get_env("default_threshold", "0.50")),
         "train_test_size": float(get_env("train_test_size", "0.20")),

@@ -21,13 +21,17 @@ This folder is separate from `/notebooks/` and lets you train, compare, and demo
 ## Quick Start
 
 ```bash
-# 1. Install PyTorch (CUDA wheel recommended for NVIDIA RTX 2050) + dependencies
-pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu121
+# 1A. Lightweight CPU-only install (~180 MB PyTorch, NO huge nvidia-* packages — great for CPU/deployment):
+pip install torch --index-url https://download.pytorch.org/whl/cpu
 pip install -r python_app/requirements.txt
 
-# 2. Launch the Streamlit UI directly (you can train all 4 BERT models from Tab 2!)
+# 1B. (OR) GPU install if you want NVIDIA RTX 2050 CUDA acceleration locally:
+# pip install torch --index-url https://download.pytorch.org/whl/cu121
+# pip install -r python_app/requirements.txt
+
+# 2. Launch the Streamlit UI directly (train all 4 BERT models in Tab 2, or analyze single sentences / batch `verse` CSVs in Tab 1!)
 streamlit run python_app/app.py
 
-# (Optional) You can also train all 4 BERT models from CLI first:
+# (Optional) Train all 4 BERT models from CLI:
 python python_app/train_transformers.py
 ```
