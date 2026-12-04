@@ -2,7 +2,8 @@
 Power BI CSV Exporter
 ---------------------
 Exports clean, flat, Power-BI-ready CSV tables into `python_app/powerbi_exports/`.
-Includes all 4 trained models' metrics automatically.
+Automatically includes all trained BERT-family models (BERT, RoBERTa, DeBERTa, SBERT)
+as well as any classical baseline or Notebook models.
 
 Run:
     python python_app/export_for_powerbi.py
@@ -11,6 +12,7 @@ Run:
 import json
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from config import (
@@ -25,12 +27,52 @@ from predict_utils import (
     SIMPLE_METRICS_PATH,
     compute_mindfulness_index,
     get_polarity,
+    list_trained_transformer_models,
     load_simple_model,
+    load_trained_transformer,
 )
+from train_transformers import get_transformer_metrics_path
 
 NOTEBOOK_ARTIFACTS_DIR = NOTEBOOK_OUTPUT_ROOT
 EXPORT_DIR = POWERBI_EXPORT_DIR
 EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _predict_dataset_probs(sentences: list[str]) -> tuple[np.ndarray, str]:
+    """Use the best trained BERT-family model if available, otherwise fall back to fast baseline."""
+    trained_transformers = list_trained_transformer_models()
+    if trained_transformers:
+        import torch
+
+        # Prefer DeBERTa > RoBERTa > BERT > SBERT
+        priority = ["deberta", "roberta", "bert", "sbert"]
+        avail_keys = [k for k, _ in trained_transformers]
+        chosen_key = next((k for k in priority if k in avail_keys), avail_keys[0])
+        bundle = load_trained_transformer(chosen_key)
+        device = bundle["device"]
+
+        if bundle["kind"] == "sbert":
+            embs = bundle["encoder"].encode(sentences, normalize_embeddings=True, show_progress_bar=False)
+            with torch.no_grad():
+                probs = torch.sigmoid(bundle["mlp"](torch.tensor(embs, dtype=torch.float32, device=device))).cpu().numpy()
+            return probs, bundle["meta"]["display_name"]
+
+        model = bundle["model"]
+        tokenizer = bundle["tokenizer"]
+        max_len = int(bundle["meta"].get("max_length", 128))
+        all_probs = []
+        for i in range(0, len(sentences), 32):
+            batch = sentences[i : i + 32]
+            enc = tokenizer(batch, truncation=True, max_length=max_len, padding=True, return_tensors="pt")
+            enc = {k: v.to(device) for k, v in enc.items()}
+            with torch.no_grad():
+                logits = model(**enc)["logits"]
+                all_probs.append(torch.sigmoid(logits).cpu().numpy())
+        return np.vstack(all_probs), bundle["meta"]["display_name"]
+
+    bundle = load_simple_model()
+    probs = bundle["pipeline"].predict_proba(sentences)
+    return probs, bundle.get("display_name", "Logistic Regression")
 
 
 def export_all_powerbi_tables() -> dict[str, Path]:
@@ -40,13 +82,13 @@ def export_all_powerbi_tables() -> dict[str, Path]:
     # ------------------------------------------------------------------
     # 1. Dataset Predictions Table (Sentence-level for Slicers & Cards)
     # ------------------------------------------------------------------
-    bundle = load_simple_model()
-    pipeline = bundle["pipeline"]
     df = pd.read_csv(find_dataset_csv(), encoding="utf-8-sig")
     df["Sentence"] = df["Sentence"].astype(str).str.strip()
     df = df.drop_duplicates(subset=["Sentence"]).reset_index(drop=True)
 
-    probs_matrix = pipeline.predict_proba(df["Sentence"].tolist())
+    sentences = df["Sentence"].tolist()
+    probs_matrix, used_model_name = _predict_dataset_probs(sentences)
+
     pred_rows = []
     for idx, row in df.iterrows():
         probs = {col: round(float(probs_matrix[idx, i]), 4) for i, col in enumerate(LABEL_COLS)}
@@ -55,6 +97,7 @@ def export_all_powerbi_tables() -> dict[str, Path]:
         record = {
             "Sentence_ID": idx + 1,
             "Sentence": row["Sentence"],
+            "Scored_By_Model": used_model_name,
             "Top_Dimension": max(probs, key=probs.get),
             "Predicted_Labels": ", ".join(active) if active else "None",
             "Predicted_Label_Count": len(active),
@@ -91,9 +134,35 @@ def export_all_powerbi_tables() -> dict[str, Path]:
     exported["pbi_dimension_summary.csv"] = p2
 
     # ------------------------------------------------------------------
-    # 3. Model Metrics Table (All 4 Local Models + Optional Notebook 02 Models)
+    # 3. Model Metrics Table (BERT/RoBERTa/DeBERTa/SBERT + Classical Baselines)
     # ------------------------------------------------------------------
     metric_rows = []
+    tr_metrics_path = get_transformer_metrics_path()
+    if tr_metrics_path.exists():
+        tr_data = json.loads(tr_metrics_path.read_text(encoding="utf-8"))
+        for _, res in tr_data.get("models", {}).items():
+            for split_name in ["train", "val", "test"]:
+                if split_name not in res:
+                    continue
+                m = res[split_name]
+                metric_rows.append(
+                    {
+                        "Model": res["model_name"],
+                        "Suite": "BERT-Family Transformer",
+                        "Family": res.get("family", "Transformer"),
+                        "Split": split_name.capitalize(),
+                        "Subset_Accuracy": m["subset_accuracy"],
+                        "Label_Accuracy": m["label_accuracy"],
+                        "Macro_Precision": m["macro_precision"],
+                        "Macro_Recall": m["macro_recall"],
+                        "Macro_F1": m["macro_f1"],
+                        "Micro_F1": m["micro_f1"],
+                        "Hamming_Loss": m["hamming_loss"],
+                        "Train_Time_sec": res.get("train_time_sec", 0.0),
+                        "Latency_ms": res.get("latency_ms_per_sentence", 0.0),
+                    }
+                )
+
     if ALL_MODELS_METRICS_PATH.exists():
         all_data = json.loads(ALL_MODELS_METRICS_PATH.read_text(encoding="utf-8"))
         for _, res in all_data.get("models", {}).items():
@@ -102,6 +171,7 @@ def export_all_powerbi_tables() -> dict[str, Path]:
                 metric_rows.append(
                     {
                         "Model": res["model_name"],
+                        "Suite": "Classical Baseline",
                         "Family": res.get("family", "ML"),
                         "Split": split_name.capitalize(),
                         "Subset_Accuracy": m["subset_accuracy"],
@@ -122,6 +192,7 @@ def export_all_powerbi_tables() -> dict[str, Path]:
             metric_rows.append(
                 {
                     "Model": sm.get("model_name", "Logistic Regression"),
+                    "Suite": "Classical Baseline",
                     "Family": "Linear Probabilistic",
                     "Split": split_name.capitalize(),
                     "Subset_Accuracy": m["subset_accuracy"],
@@ -135,29 +206,6 @@ def export_all_powerbi_tables() -> dict[str, Path]:
                     "Latency_ms": 0.2,
                 }
             )
-
-    nb_metrics_path = NOTEBOOK_ARTIFACTS_DIR / "metrics" / "metrics_summary.json"
-    if nb_metrics_path.exists():
-        nb_data = json.loads(nb_metrics_path.read_text(encoding="utf-8"))
-        for _, res in nb_data.get("models", {}).items():
-            for split_name in ["train", "val", "test"]:
-                m = res[split_name]
-                metric_rows.append(
-                    {
-                        "Model": f"{res['model']} (Notebook)",
-                        "Family": "Transformer",
-                        "Split": split_name.capitalize(),
-                        "Subset_Accuracy": m["subset_accuracy"],
-                        "Label_Accuracy": m["label_accuracy"],
-                        "Macro_Precision": m["macro_precision"],
-                        "Macro_Recall": m["macro_recall"],
-                        "Macro_F1": m["macro_f1"],
-                        "Micro_F1": m["micro_f1"],
-                        "Hamming_Loss": m["hamming_loss"],
-                        "Train_Time_sec": 0.0,
-                        "Latency_ms": res.get("latency_ms_per_sentence", 0.0),
-                    }
-                )
 
     metrics_df = pd.DataFrame(metric_rows)
     p3 = EXPORT_DIR / "pbi_model_metrics.csv"

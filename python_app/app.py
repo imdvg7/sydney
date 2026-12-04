@@ -1,10 +1,11 @@
 """
 Bhagavad Gita Mindfulness Analyzer — Simple College Project Streamlit UI
 ------------------------------------------------------------------------
-Clean, easy-to-explain 4-tab Streamlit web interface:
-  Tab 1: Analyze Sentence  (Input -> 10 Dimensions + Mindfulness Index + Charts)
-  Tab 2: Train Models      (Configure training params -> save to `.env` -> Train & Test 4 models)
-  Tab 3: Models            (Compare all 4 trained models: scores, charts, heatmap & differences)
+Clean 4-tab Streamlit web interface featuring the 4 BERT-Family Models
+(BERT, RoBERTa, DeBERTa-v3, SBERT) plus fast Classical Baselines:
+  Tab 1: Analyze Sentence  (Input -> 10 Dimensions + Mindfulness Index + Charts + Attention)
+  Tab 2: Train Models      (Configure `.env` parameters -> Train & Test BERT/RoBERTa/DeBERTa/SBERT)
+  Tab 3: Models            (Compare all 4 BERT models: scores, curves, heatmap & differences)
   Tab 4: Power BI Export   (1-click CSV export + Power BI Desktop guide)
 
 Run:
@@ -12,7 +13,6 @@ Run:
 """
 
 import json
-from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -24,20 +24,29 @@ from config import (
     LABEL_COLS,
     find_dataset_csv,
     get_training_params,
+    get_transformer_params,
     get_writable_env_path,
     update_env_vars,
 )
 from export_for_powerbi import EXPORT_DIR, export_all_powerbi_tables
 from predict_utils import (
     ALL_MODELS_METRICS_PATH,
-    NOTEBOOK_ARTIFACTS_DIR,
     list_available_notebook_models,
     list_trained_local_models,
+    list_trained_transformer_models,
     load_trained_model,
+    load_trained_transformer,
+    predict_with_loaded_transformer,
     predict_with_notebook_transformer,
     predict_with_simple_model,
 )
-from train_simple import MODEL_CATALOG, train_all_models
+from train_simple import MODEL_CATALOG as CLASSICAL_CATALOG, train_all_models
+from train_transformers import (
+    TRANSFORMER_CATALOG,
+    check_transformer_dependencies,
+    get_transformer_metrics_path,
+    train_all_transformers,
+)
 
 # ------------------------------------------------------------------
 # Page Config & Sample Sentences
@@ -57,13 +66,19 @@ SAMPLE_SENTENCES = {
 }
 
 
-@st.cache_resource
-def get_cached_local_model(model_key: str):
+# Keep max_entries=1 for Transformer cache so 4 GB VRAM (RTX 2050) never OOMs when switching models
+@st.cache_resource(max_entries=1)
+def get_cached_transformer(model_key: str):
+    return load_trained_transformer(model_key)
+
+
+@st.cache_resource(max_entries=4)
+def get_cached_classical(model_key: str):
     return load_trained_model(model_key)
 
 
 # ------------------------------------------------------------------
-# Simple Matplotlib Chart Helpers
+# Clean Matplotlib Chart Helpers
 # ------------------------------------------------------------------
 def plot_horizontal_bars(probs: dict[str, float], threshold: float):
     items = sorted(probs.items(), key=lambda x: x[1])
@@ -84,15 +99,22 @@ def plot_horizontal_bars(probs: dict[str, float], threshold: float):
     return fig
 
 
-def plot_radar_chart(probs: dict[str, float]):
+def plot_radar_chart(probs: dict[str, float], sbert_sim: dict[str, float] | None = None):
     vals = [probs[c] for c in LABEL_COLS]
     vals += vals[:1]
     angles = np.linspace(0, 2 * np.pi, len(LABEL_COLS), endpoint=False).tolist()
     angles += angles[:1]
 
     fig, ax = plt.subplots(figsize=(5.8, 5.2), subplot_kw={"polar": True})
-    ax.plot(angles, vals, linewidth=2, color="#2b5c8f")
-    ax.fill(angles, vals, color="#2b5c8f", alpha=0.18)
+    ax.plot(angles, vals, linewidth=2, color="#2b5c8f", label="Classifier Prob (p)")
+    ax.fill(angles, vals, color="#2b5c8f", alpha=0.16)
+
+    if sbert_sim is not None:
+        s_vals = [sbert_sim[c] for c in LABEL_COLS]
+        s_vals += s_vals[:1]
+        ax.plot(angles, s_vals, linewidth=1.6, linestyle="--", color="#2e7d5b", label="SBERT Anchor Sim (s)")
+        ax.legend(loc="upper right", bbox_to_anchor=(1.28, 1.12), fontsize=8)
+
     ax.set_xticks(angles[:-1])
     ax.set_xticklabels(LABEL_COLS, fontsize=8)
     ax.tick_params(axis="x", pad=10)
@@ -102,7 +124,7 @@ def plot_radar_chart(probs: dict[str, float]):
     return fig
 
 
-def plot_4model_benchmark(models_dict: dict):
+def plot_4model_benchmark(models_dict: dict, title: str = "4-Model Performance Comparison (Test Split)"):
     metrics_spec = [
         ("subset_accuracy", "Subset Acc"),
         ("label_accuracy", "Label Acc"),
@@ -129,7 +151,7 @@ def plot_4model_benchmark(models_dict: dict):
     ax.set_xticklabels([lbl for _, lbl in metrics_spec])
     ax.set_ylim(0, 1.14)
     ax.set_ylabel("Test Set Score")
-    ax.set_title("4-Model Performance Comparison (Test Split)", fontweight="bold")
+    ax.set_title(title, fontweight="bold")
     ax.grid(axis="y", linestyle="--", alpha=0.35)
     ax.legend(loc="lower right", ncol=2, fontsize=8.5)
     plt.tight_layout()
@@ -162,6 +184,40 @@ def plot_train_vs_test_gap(models_dict: dict):
     return fig
 
 
+def plot_epoch_learning_curves(models_dict: dict):
+    """Plot Validation Macro-F1 across training epochs for BERT / RoBERTa / DeBERTa."""
+    encoder_keys = [k for k in ["bert", "roberta", "deberta"] if k in models_dict and models_dict[k].get("history")]
+    if not encoder_keys:
+        return None
+
+    palette = {"bert": "#2b5c8f", "roberta": "#2e7d5b", "deberta": "#d97736"}
+    fig, axes = plt.subplots(1, 2, figsize=(11.5, 4.0))
+
+    for key in encoder_keys:
+        res = models_dict[key]
+        hist = pd.DataFrame(res["history"])
+        col = palette.get(key, "#334155")
+        axes[0].plot(hist["epoch"], hist["train_loss"], marker="o", linestyle="-", color=col, label=f"{res['model_name']} Train")
+        axes[0].plot(hist["epoch"], hist["val_loss"], marker="s", linestyle="--", color=col, alpha=0.7, label=f"{res['model_name']} Val")
+        axes[1].plot(hist["epoch"], hist["val_macro_f1"], marker="o", linewidth=2, color=col, label=res["model_name"])
+
+    axes[0].set_title("Epoch Loss Curves (Train vs. Val)", fontweight="bold")
+    axes[0].set_xlabel("Epoch")
+    axes[0].set_ylabel("BCE Loss")
+    axes[0].grid(linestyle="--", alpha=0.3)
+    axes[0].legend(fontsize=7.8, ncol=2)
+
+    axes[1].set_title("Validation Macro-F1 Trajectory", fontweight="bold")
+    axes[1].set_xlabel("Epoch")
+    axes[1].set_ylabel("Val Macro-F1")
+    axes[1].set_ylim(0, 1.05)
+    axes[1].grid(linestyle="--", alpha=0.3)
+    axes[1].legend(fontsize=8.5)
+
+    plt.tight_layout()
+    return fig
+
+
 def plot_per_dimension_heatmap(models_dict: dict):
     model_names = [res["model_name"] for res in models_dict.values()]
     matrix = np.array(
@@ -175,7 +231,7 @@ def plot_per_dimension_heatmap(models_dict: dict):
     ax.set_yticklabels(model_names, fontsize=9)
     ax.set_xticks(np.arange(len(LABEL_COLS)))
     ax.set_xticklabels(LABEL_COLS, rotation=28, ha="right", fontsize=8.5)
-    ax.set_title("Per-Dimension Test F1 Score Across All 4 Models", fontweight="bold", pad=10)
+    ax.set_title("Per-Dimension Test F1 Score Across Models", fontweight="bold", pad=10)
 
     for r in range(matrix.shape[0]):
         for c in range(matrix.shape[1]):
@@ -188,43 +244,196 @@ def plot_per_dimension_heatmap(models_dict: dict):
     return fig
 
 
+def render_model_comparison_section(all_data: dict, suite_title: str, show_learning_curves: bool = False):
+    """Shared comparison dashboard renderer for the 4 BERT models (or 4 classical baselines)."""
+    models_dict = all_data.get("models", {})
+    if not models_dict:
+        st.warning("Metrics file is empty. Please train models in Tab 2.")
+        return
+
+    meta_parts = [
+        f"Last trained: **{all_data.get('trained_at', 'N/A')}**",
+        f"Rows: **{all_data.get('total_clean_rows', '-')}** (Train: {all_data.get('train_size', '-')}",
+    ]
+    if "val_size" in all_data:
+        meta_parts[-1] += f", Val: {all_data['val_size']}"
+    meta_parts[-1] += f", Test: {all_data.get('test_size', '-')})"
+    if all_data.get("device"):
+        meta_parts.append(f"Hardware: **{all_data['device']}**")
+    st.caption("  |  ".join(meta_parts))
+
+    # Top 4 Highlight Cards
+    best_f1 = max(models_dict.values(), key=lambda r: r["test"]["macro_f1"])
+    best_acc = max(models_dict.values(), key=lambda r: r["test"]["label_accuracy"])
+    best_sub = max(models_dict.values(), key=lambda r: r["test"]["subset_accuracy"])
+    fastest = min(models_dict.values(), key=lambda r: r["latency_ms_per_sentence"])
+
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Best Macro-F1", f"{best_f1['test']['macro_f1']:.4f}", best_f1["model_name"])
+    k2.metric("Best Label Accuracy", f"{best_acc['test']['label_accuracy']:.4f}", best_acc["model_name"])
+    k3.metric("Best Subset Accuracy", f"{best_sub['test']['subset_accuracy']:.4f}", best_sub["model_name"])
+    k4.metric("Fastest Inference", f"{fastest['latency_ms_per_sentence']:.2f} ms/sent", fastest["model_name"])
+
+    # Full Scoring Parameters Table
+    st.markdown(f"#### Scoring Parameters — {suite_title}")
+    has_val = any("val" in r for r in models_dict.values())
+    split_options = ["Test Only", "Train vs. Val vs. Test" if has_val else "Train vs. Test", "Train Only"]
+    split_filter = st.radio(
+        "View Split:",
+        options=split_options,
+        horizontal=True,
+        key=f"split_radio_{suite_title}",
+    )
+
+    if split_filter == "Test Only":
+        splits_to_show = ["test"]
+    elif split_filter == "Train Only":
+        splits_to_show = ["train"]
+    else:
+        splits_to_show = ["train", "val", "test"] if has_val else ["train", "test"]
+
+    table_rows = []
+    for res in models_dict.values():
+        for sp in splits_to_show:
+            if sp not in res:
+                continue
+            m = res[sp]
+            table_rows.append({
+                "Model": res["model_name"],
+                "Architecture / Family": res.get("family", ""),
+                "Checkpoint": res.get("checkpoint", "TF-IDF"),
+                "Split": sp.capitalize(),
+                "Subset Acc": m["subset_accuracy"],
+                "Label Acc": m["label_accuracy"],
+                "Macro Precision": m["macro_precision"],
+                "Macro Recall": m["macro_recall"],
+                "Macro F1": m["macro_f1"],
+                "Micro F1": m["micro_f1"],
+                "Hamming Loss": m["hamming_loss"],
+                "Train Time (s)": res.get("train_time_sec", 0.0),
+                "Latency (ms/sent)": res.get("latency_ms_per_sentence", 0.0),
+            })
+    st.dataframe(pd.DataFrame(table_rows), use_container_width=True, hide_index=True)
+
+    # Charts Row: Grouped Benchmark + Train vs Test Overfitting Check
+    chart_left, chart_right = st.columns([1.35, 1.0])
+    with chart_left:
+        st.pyplot(plot_4model_benchmark(models_dict, title=f"{suite_title} — Test Benchmark"))
+    with chart_right:
+        st.pyplot(plot_train_vs_test_gap(models_dict))
+
+    # Epoch Learning Curves (for BERT / RoBERTa / DeBERTa)
+    if show_learning_curves:
+        curve_fig = plot_epoch_learning_curves(models_dict)
+        if curve_fig is not None:
+            st.markdown("#### Transformer Training & Validation Learning Curves")
+            st.pyplot(curve_fig)
+
+    # Per-Dimension F1 Heatmap
+    st.markdown("#### Per-Dimension Test F1 Breakdown (Where Each Model Differs)")
+    st.pyplot(plot_per_dimension_heatmap(models_dict))
+
+    # Auto-Generated Overall Difference Summary
+    st.markdown("#### Overall Difference Between Models (Based on Your Trained Dataset Results)")
+    sorted_by_f1 = sorted(models_dict.values(), key=lambda r: r["test"]["macro_f1"], reverse=True)
+    top_m = sorted_by_f1[0]
+    low_m = sorted_by_f1[-1]
+    f1_spread = (top_m["test"]["macro_f1"] - low_m["test"]["macro_f1"]) * 100.0
+
+    gaps = [
+        (res["model_name"], round(res["train"]["macro_f1"] - res["test"]["macro_f1"], 4))
+        for res in models_dict.values()
+    ]
+    most_overfit = max(gaps, key=lambda x: x[1])
+    best_generalizer = min(gaps, key=lambda x: abs(x[1]))
+
+    dim_winners = {res["model_name"]: [] for res in models_dict.values()}
+    for dim in LABEL_COLS:
+        winner = max(models_dict.values(), key=lambda r: r["test"]["per_class_f1"].get(dim, 0.0))
+        dim_winners[winner["model_name"]].append(dim)
+
+    st.markdown(
+        f"- **Overall F1 Leader:** **{top_m['model_name']}** achieved the highest Test Macro-F1 "
+        f"(**{top_m['test']['macro_f1']:.4f}**) and Label Accuracy (**{top_m['test']['label_accuracy']:.4f}**), "
+        f"outperforming **{low_m['model_name']}** (**{low_m['test']['macro_f1']:.4f}**) by **{f1_spread:.2f} percentage points**.\n"
+        f"- **Generalization vs. Overfitting:** **{best_generalizer[0]}** had the smallest Train–Test Macro-F1 gap "
+        f"(**{best_generalizer[1]:+.4f}**), while **{most_overfit[0]}** had the largest gap "
+        f"(**{most_overfit[1]:+.4f}**).\n"
+        f"- **Speed Trade-Off:** **{fastest['model_name']}** had the lowest inference latency "
+        f"(**{fastest['latency_ms_per_sentence']:.2f} ms/sentence**, trained in **{fastest['train_time_sec']:.1f}s**)."
+    )
+
+    card_cols = st.columns(len(models_dict))
+    for col, res in zip(card_cols, models_dict.values()):
+        gap_val = res["train"]["macro_f1"] - res["test"]["macro_f1"]
+        won_list = dim_winners.get(res["model_name"], [])
+        with col:
+            st.markdown(f"**{res['model_name']}**")
+            st.caption(res.get("family", ""))
+            st.write(res.get("short_desc", ""))
+            st.caption(
+                f"Test F1: `{res['test']['macro_f1']:.3f}` · "
+                f"Gap: `{gap_val:+.3f}` · "
+                f"Dims Won: `{len(won_list)}/10`"
+            )
+            if won_list:
+                st.caption("Strongest on: " + ", ".join(won_list[:4]) + ("..." if len(won_list) > 4 else ""))
+
+    with st.expander("`.env` Parameters Used for This Run"):
+        st.json(all_data.get("env_params", {}))
+
+
 # ------------------------------------------------------------------
 # Header & Sidebar Settings
 # ------------------------------------------------------------------
-live_params = get_training_params()
+tr_params = get_transformer_params()
+cl_params = get_training_params()
+deps_ok, missing_pkgs, dev_info = check_transformer_dependencies()
 
 st.title("Bhagavad Gita Mindfulness Analyzer")
-st.caption("Simple multi-label NLP interface for training models, comparing 4 algorithms, analyzing sentences, and exporting to Power BI.")
+st.caption("Multi-label NLP studio for training & comparing BERT, RoBERTa, DeBERTa-v3, and SBERT on your local dataset.")
 
-trained_local_models = list_trained_local_models()
-local_label_to_key = {f"{name} (Local)": key for key, name in trained_local_models}
-if not local_label_to_key:
-    local_label_to_key = {"Logistic Regression (Auto-Train)": "logistic_regression"}
-
+trained_transformers = list_trained_transformer_models()
+trained_classical = list_trained_local_models()
 notebook_models = list_available_notebook_models()
-model_options = list(local_label_to_key.keys()) + [
-    f"Transformer ({m.upper()} from Notebook 02)" for m in notebook_models
-]
+
+model_registry: dict[str, tuple[str, str]] = {}
+for key, name in trained_transformers:
+    model_registry[f"{name} (Trained BERT-Family)"] = ("transformer", key)
+for key, name in trained_classical:
+    model_registry[f"{name} (Fast Baseline)"] = ("classical", key)
+for key in notebook_models:
+    model_registry[f"{key.upper()} (Notebook 02)"] = ("notebook", key)
+
+if not model_registry:
+    model_registry["Logistic Regression (Auto-Train Fast Baseline)"] = ("classical", "logistic_regression")
 
 with st.sidebar:
     st.header("Settings")
-    selected_model = st.selectbox("Active Model (for Tab 1)", model_options)
+    selected_model_label = st.selectbox("Active Model (for Tab 1)", list(model_registry.keys()))
+    use_custom_threshold = st.checkbox("Override per-class threshold", value=True)
     threshold = st.slider(
         "Prediction Threshold",
         min_value=0.30,
         max_value=0.70,
-        value=float(live_params["default_threshold"]),
+        value=float(tr_params["default_threshold"]),
         step=0.05,
+        disabled=not use_custom_threshold,
     )
     st.divider()
-    st.caption(f"Dataset (.env): `{live_params['dataset_file_name']}`")
+    if deps_ok:
+        hw_text = f"GPU: {dev_info['gpu_name']} ({dev_info['vram_gb']} GB)" if dev_info["cuda_available"] else "CPU Mode (CUDA not detected)"
+        st.caption(f"PyTorch: `{hw_text}`")
+    else:
+        st.caption(f"Install BERT deps: `{' '.join(missing_pkgs)}`")
+    st.caption(f"Dataset (.env): `{tr_params['dataset_file_name']}`")
     if ACTIVE_ENV_FILE is not None:
         st.caption(f"Config loaded: `{ACTIVE_ENV_FILE.name}`")
     st.markdown(
         "**Workflow:**\n"
-        "1. **Analyze Sentence** with any trained model.\n"
-        "2. **Train Models** with custom `.env` parameters.\n"
-        "3. **Models** to compare all 4 models side-by-side.\n"
+        "1. **Analyze Sentence** with BERT / RoBERTa / DeBERTa / SBERT.\n"
+        "2. **Train Models** with `.env` hyperparameters.\n"
+        "3. **Models** to compare all 4 BERT models.\n"
         "4. **Power BI Export** for CSV dashboards."
     )
 
@@ -256,13 +465,17 @@ with tab1:
         if not sentence.strip():
             st.warning("Please enter a sentence first.")
         else:
-            if selected_model in local_label_to_key:
-                model_key = local_label_to_key[selected_model]
-                bundle = get_cached_local_model(model_key)
-                result = predict_with_simple_model(sentence.strip(), bundle, threshold=threshold)
-            else:
-                run_key = selected_model.split("(")[1].split(" ")[0].lower()
-                result = predict_with_notebook_transformer(sentence.strip(), run_key)
+            kind, model_key = model_registry[selected_model_label]
+            with st.spinner(f"Running {selected_model_label}..."):
+                if kind == "transformer":
+                    loaded = get_cached_transformer(model_key)
+                    thr_arg = threshold if use_custom_threshold else None
+                    result = predict_with_loaded_transformer(sentence.strip(), loaded, threshold_override=thr_arg)
+                elif kind == "notebook":
+                    result = predict_with_notebook_transformer(sentence.strip(), model_key)
+                else:
+                    bundle = get_cached_classical(model_key)
+                    result = predict_with_simple_model(sentence.strip(), bundle, threshold=threshold)
 
             log_row = {
                 "Sentence": result["sentence"],
@@ -290,12 +503,37 @@ with tab1:
             with col_left:
                 st.pyplot(plot_horizontal_bars(result["probabilities"], threshold))
             with col_right:
-                st.pyplot(plot_radar_chart(result["probabilities"]))
+                st.pyplot(plot_radar_chart(result["probabilities"], sbert_sim=result.get("sbert_alignment")))
 
             if result["top_words"]:
                 st.subheader(f"Top Influential Words for '{result['top_label']}'")
-                words_df = pd.DataFrame(result["top_words"], columns=["Word / Phrase", "Weight Contribution"])
+                words_df = pd.DataFrame(
+                    result["top_words"],
+                    columns=["Word / Phrase", result.get("explain_metric", "Score")],
+                )
                 st.dataframe(words_df, use_container_width=True, hide_index=True)
+
+    # Side-by-side live comparison across all trained BERT models on the current sentence
+    if len(trained_transformers) >= 2 and sentence.strip():
+        with st.expander("Compare All Trained BERT Models on This Sentence"):
+            if st.button("Run All Trained BERT Models Side-by-Side"):
+                comp_rows = []
+                prog = st.progress(0.0, text="Comparing models...")
+                for i, (t_key, t_name) in enumerate(trained_transformers, start=1):
+                    prog.progress(i / len(trained_transformers), text=f"Scoring with {t_name}...")
+                    loaded = get_cached_transformer(t_key)
+                    res = predict_with_loaded_transformer(
+                        sentence.strip(), loaded, threshold_override=threshold if use_custom_threshold else None
+                    )
+                    comp_rows.append({
+                        "Model": t_name,
+                        "Mindfulness Index": res["mindfulness_index"],
+                        "Top Dimension": res["top_label"],
+                        "Top Prob": res["probabilities"][res["top_label"]],
+                        "Active Labels": ", ".join(res["active_labels"]) or "None",
+                    })
+                prog.empty()
+                st.dataframe(pd.DataFrame(comp_rows), use_container_width=True, hide_index=True)
 
     if st.session_state["history"]:
         st.divider()
@@ -314,324 +552,202 @@ with tab1:
         )
 
 # ==================================================================
-# TAB 2: TRAIN MODELS (WRITES TRAINING PARAMS TO `.env` & TRAINS)
+# TAB 2: TRAIN MODELS (BERT / RoBERTa / DeBERTa / SBERT -> `.env`)
 # ==================================================================
 with tab2:
-    st.subheader("Train & Test All 4 Models (Parameters Saved to `.env`)")
+    st.subheader("Train & Test BERT, RoBERTa, DeBERTa-v3, and SBERT (Saved to `.env`)")
     st.write(
-        "Adjust the training parameters below. Clicking **Save to .env & Train Models** writes your values "
-        "directly into the project's `.env` file and runs training + test evaluation using those exact `.env` settings."
+        "Configure the training parameters below. Clicking **Save to .env & Train BERT Models** writes all "
+        "parameters directly into `.env` and runs fine-tuning + validation threshold tuning + holdout testing."
     )
 
-    try:
-        resolved_csv = find_dataset_csv()
-        st.info(f"Active Dataset Detected: `{resolved_csv}`")
-    except FileNotFoundError as exc:
-        st.error(str(exc))
+    # Hardware & dataset check banner
+    col_hw, col_ds = st.columns(2)
+    with col_hw:
+        if not deps_ok:
+            st.error(
+                f"Missing packages for BERT models: `{', '.join(missing_pkgs)}`. "
+                "Run: `pip install -r python_app/requirements.txt`"
+            )
+        elif dev_info["cuda_available"]:
+            st.success(f"GPU Ready: **{dev_info['gpu_name']}** ({dev_info['vram_gb']} GB VRAM) — RTX 2050 `fp16` mode enabled")
+        else:
+            st.warning("CUDA GPU not detected — training will run on CPU (SBERT takes ~15s; BERT/RoBERTa/DeBERTa take longer on CPU).")
 
-    with st.form("train_env_form"):
-        st.markdown("#### 1. Dataset & Train/Test Split (`.env`)")
-        col_a, col_b, col_c = st.columns(3)
-        in_ds_name = col_a.text_input("dataset_file_name", value=live_params["dataset_file_name"])
-        in_ds_path = col_b.text_input("dataset_file_path", value=live_params["dataset_file_path"])
-        in_test_size = col_c.slider(
-            "train_test_size (Test Fraction)",
-            min_value=0.10,
-            max_value=0.40,
-            value=float(live_params["train_test_size"]),
-            step=0.05,
-        )
+    with col_ds:
+        try:
+            resolved_csv = find_dataset_csv()
+            st.info(f"Active Dataset (`.env`): `{resolved_csv}`")
+        except FileNotFoundError as exc:
+            st.error(str(exc))
 
-        col_d, col_e, col_f = st.columns(3)
-        in_seed = col_d.number_input("random_seed", min_value=0, max_value=9999, value=int(live_params["random_seed"]), step=1)
-        in_threshold = col_e.slider(
-            "default_threshold (Evaluation Cutoff)",
-            min_value=0.30,
-            max_value=0.70,
-            value=float(live_params["default_threshold"]),
-            step=0.05,
-        )
-        in_class_weight = col_f.selectbox(
-            "class_weight_mode",
-            options=["balanced", "none"],
-            index=0 if live_params["class_weight_mode"] == "balanced" else 1,
-        )
+    with st.form("train_bert_env_form"):
+        st.markdown("#### 1. Dataset & Split Settings (`.env`)")
+        c1, c2, c3 = st.columns(3)
+        in_ds_name = c1.text_input("dataset_file_name", value=tr_params["dataset_file_name"])
+        in_ds_path = c2.text_input("dataset_file_path", value=tr_params["dataset_file_path"])
+        in_out_dir = c3.text_input("transformer_models_dir (checkpoints folder)", value=tr_params["transformer_models_dir"])
 
-        st.markdown("#### 2. Text Feature Extraction (TF-IDF in `.env`)")
-        col_t1, col_t2 = st.columns(2)
-        in_max_feat = col_t1.slider(
-            "tfidf_max_features",
-            min_value=1000,
-            max_value=10000,
-            value=int(live_params["tfidf_max_features"]),
-            step=500,
-        )
-        in_ngram = col_t2.selectbox(
-            "tfidf_ngram_max (1 = unigrams, 2 = unigrams + bigrams)",
-            options=[1, 2],
-            index=0 if int(live_params["tfidf_ngram_max"]) == 1 else 1,
-        )
+        c4, c5, c6, c7 = st.columns(4)
+        in_test_size = c4.slider("train_test_size", 0.10, 0.35, float(tr_params["train_test_size"]), 0.05)
+        in_seed = c5.number_input("random_seed", min_value=0, max_value=9999, value=int(tr_params["random_seed"]), step=1)
+        in_threshold = c6.slider("default_threshold", 0.30, 0.70, float(tr_params["default_threshold"]), 0.05)
+        in_alpha = c7.slider("mindfulness_alpha (MI weight)", 0.0, 1.0, float(tr_params["mindfulness_alpha"]), 0.05)
 
-        st.markdown("#### 3. Per-Model Hyperparameters (`.env`)")
-        m1, m2, m3, m4 = st.columns(4)
-        in_logreg_c = m1.number_input(
-            "logreg_c (Logistic Reg C)",
-            min_value=0.1,
-            max_value=20.0,
-            value=float(live_params["logreg_c"]),
-            step=0.5,
+        st.markdown("#### 2. BERT / RoBERTa / DeBERTa / SBERT Hyperparameters (RTX 2050 4 GB VRAM Tuned)")
+        h1, h2, h3, h4 = st.columns(4)
+        in_epochs = h1.number_input("transformer_epochs", min_value=1, max_value=12, value=int(tr_params["transformer_epochs"]), step=1)
+        in_batch = h2.selectbox("transformer_batch_size", options=[4, 8, 16], index=[4, 8, 16].index(int(tr_params["transformer_batch_size"])) if int(tr_params["transformer_batch_size"]) in [4, 8, 16] else 1)
+        in_accum = h3.selectbox("transformer_grad_accum", options=[1, 2, 4], index=[1, 2, 4].index(int(tr_params["transformer_grad_accum"])) if int(tr_params["transformer_grad_accum"]) in [1, 2, 4] else 1)
+        in_maxlen = h4.selectbox("transformer_max_length", options=[64, 128, 256], index=[64, 128, 256].index(int(tr_params["transformer_max_length"])) if int(tr_params["transformer_max_length"]) in [64, 128, 256] else 1)
+
+        h5, h6, h7, h8 = st.columns(4)
+        lr_choices = ["1e-5", "2e-5", "3e-5", "5e-5"]
+        cur_lr_str = f"{tr_params['transformer_lr']:.0e}".replace("e-0", "e-")
+        in_lr = h5.selectbox("transformer_lr", options=lr_choices, index=lr_choices.index(cur_lr_str) if cur_lr_str in lr_choices else 1)
+        in_sbert_ep = h6.number_input("sbert_mlp_epochs", min_value=10, max_value=120, value=int(tr_params["sbert_mlp_epochs"]), step=10)
+        in_fp16 = h7.checkbox("transformer_fp16 (4GB VRAM)", value=bool(tr_params["transformer_fp16"]))
+        in_grad_ckpt = h8.checkbox("transformer_grad_ckpt", value=bool(tr_params["transformer_grad_ckpt"]))
+
+        st.markdown("#### 3. Hugging Face Model Checkpoints (`.env`)")
+        ck1, ck2, ck3, ck4 = st.columns(4)
+        in_bert_ck = ck1.text_input("bert_checkpoint", value=tr_params["bert_checkpoint"])
+        in_rob_ck = ck2.text_input("roberta_checkpoint", value=tr_params["roberta_checkpoint"])
+        deberta_opts = ["microsoft/deberta-v3-small", "microsoft/deberta-v3-base"]
+        in_deb_ck = ck3.selectbox(
+            "deberta_checkpoint",
+            options=deberta_opts,
+            index=deberta_opts.index(tr_params["deberta_checkpoint"]) if tr_params["deberta_checkpoint"] in deberta_opts else 0,
         )
-        in_svm_c = m2.number_input(
-            "svm_c (Linear SVM C)",
-            min_value=0.1,
-            max_value=20.0,
-            value=float(live_params["svm_c"]),
-            step=0.5,
-        )
-        in_nb_alpha = m3.number_input(
-            "nb_alpha (Naive Bayes alpha)",
-            min_value=0.1,
-            max_value=5.0,
-            value=float(live_params["nb_alpha"]),
-            step=0.1,
-        )
-        in_rf_trees = m4.number_input(
-            "rf_n_estimators (RF Trees)",
-            min_value=20,
-            max_value=300,
-            value=int(live_params["rf_n_estimators"]),
-            step=20,
-        )
-        in_rf_depth = m4.number_input(
-            "rf_max_depth (0 = unlimited)",
-            min_value=0,
-            max_value=60,
-            value=int(live_params["rf_max_depth"]),
-            step=5,
+        in_sbert_ck = ck4.text_input("sbert_checkpoint", value=tr_params["sbert_checkpoint"])
+
+        in_tune_thr = st.checkbox(
+            "tune_thresholds (Optimize per-class thresholds on Validation split to maximize Macro-F1)",
+            value=bool(tr_params["tune_thresholds"]),
         )
 
-        st.markdown("#### 4. Select Models to Train")
-        all_keys = list(MODEL_CATALOG.keys())
-        selected_keys = st.multiselect(
-            "Choose which models to train & test:",
-            options=all_keys,
-            default=all_keys,
-            format_func=lambda k: f"{MODEL_CATALOG[k]['display_name']} — {MODEL_CATALOG[k]['family']}",
+        st.markdown("#### 4. Select Which BERT Models to Train")
+        all_t_keys = ["bert", "roberta", "deberta", "sbert"]
+        selected_t_keys = st.multiselect(
+            "Models to fine-tune & test:",
+            options=all_t_keys,
+            default=all_t_keys,
+            format_func=lambda k: f"{TRANSFORMER_CATALOG[k]['display_name']} — {TRANSFORMER_CATALOG[k]['family']}",
         )
 
-        btn_col1, btn_col2 = st.columns([1, 1.5])
-        save_only_clicked = btn_col1.form_submit_button("Save Parameters to .env")
-        train_clicked = btn_col2.form_submit_button("Save to .env & Train Models", type="primary")
+        b1, b2 = st.columns([1, 1.6])
+        save_env_clicked = b1.form_submit_button("Save Parameters to .env")
+        train_bert_clicked = b2.form_submit_button("Save to .env & Train BERT Models", type="primary", disabled=not deps_ok)
 
-    if save_only_clicked or train_clicked:
+    if save_env_clicked or train_bert_clicked:
         env_updates = {
             "dataset_file_name": in_ds_name.strip(),
             "dataset_file_path": in_ds_path.strip(),
+            "transformer_models_dir": in_out_dir.strip(),
+            "train_test_size": f"{in_test_size:.2f}",
             "random_seed": str(int(in_seed)),
             "default_threshold": f"{in_threshold:.2f}",
-            "train_test_size": f"{in_test_size:.2f}",
-            "tfidf_max_features": str(int(in_max_feat)),
-            "tfidf_ngram_max": str(int(in_ngram)),
-            "class_weight_mode": in_class_weight,
-            "logreg_c": f"{in_logreg_c:.2f}",
-            "svm_c": f"{in_svm_c:.2f}",
-            "nb_alpha": f"{in_nb_alpha:.2f}",
-            "rf_n_estimators": str(int(in_rf_trees)),
-            "rf_max_depth": str(int(in_rf_depth)),
+            "mindfulness_alpha": f"{in_alpha:.2f}",
+            "transformer_epochs": str(int(in_epochs)),
+            "transformer_batch_size": str(int(in_batch)),
+            "transformer_grad_accum": str(int(in_accum)),
+            "transformer_max_length": str(int(in_maxlen)),
+            "transformer_lr": in_lr,
+            "transformer_fp16": "true" if in_fp16 else "false",
+            "transformer_grad_ckpt": "true" if in_grad_ckpt else "false",
+            "sbert_mlp_epochs": str(int(in_sbert_ep)),
+            "bert_checkpoint": in_bert_ck.strip(),
+            "roberta_checkpoint": in_rob_ck.strip(),
+            "deberta_checkpoint": in_deb_ck.strip(),
+            "sbert_checkpoint": in_sbert_ck.strip(),
+            "tune_thresholds": "true" if in_tune_thr else "false",
         }
         saved_env_path = update_env_vars(env_updates)
-        st.success(f"Saved {len(env_updates)} training parameters to `{saved_env_path}`.")
+        st.success(f"Saved {len(env_updates)} parameters to `{saved_env_path}`.")
 
-        if train_clicked:
-            if not selected_keys:
-                st.warning("Please select at least one model to train.")
+        if train_bert_clicked:
+            if not selected_t_keys:
+                st.warning("Select at least one model to train.")
             else:
-                progress_bar = st.progress(0.0, text="Starting training...")
+                progress_bar = st.progress(0.0, text="Initializing PyTorch training pipeline...")
 
-                def _on_progress(done: int, total: int, msg: str):
-                    progress_bar.progress(done / max(total, 1), text=msg)
+                def _on_tr_progress(frac: float, msg: str):
+                    progress_bar.progress(max(0.0, min(1.0, frac)), text=msg)
 
                 try:
-                    summary = train_all_models(selected_keys=selected_keys, progress_callback=_on_progress)
-                    # Clear cached models so Tab 1 immediately uses the newly trained `.pkl` files
-                    get_cached_local_model.clear()
+                    summary = train_all_transformers(selected_keys=selected_t_keys, progress_callback=_on_tr_progress)
+                    get_cached_transformer.clear()
                     st.success(
-                        f"Trained {len(selected_keys)} model(s) on {summary['train_size']} train rows and "
-                        f"evaluated on {summary['test_size']} test rows! Open the **3. Models** tab to compare them."
+                        f"Finished training {len(selected_t_keys)} BERT-family model(s) on {summary['train_size']} train / "
+                        f"{summary['val_size']} val / {summary['test_size']} test rows! Open **3. Models** to compare them."
                     )
-
-                    quick_rows = []
-                    for k in selected_keys:
-                        r = summary["models"][k]
-                        quick_rows.append({
-                            "Model": r["model_name"],
-                            "Test Label Acc": r["test"]["label_accuracy"],
-                            "Test Macro F1": r["test"]["macro_f1"],
-                            "Test Subset Acc": r["test"]["subset_accuracy"],
-                            "Hamming Loss": r["test"]["hamming_loss"],
-                            "Train Time (s)": r["train_time_sec"],
-                        })
+                    quick_rows = [
+                        {
+                            "Model": summary["models"][k]["model_name"],
+                            "Checkpoint": summary["models"][k]["checkpoint"],
+                            "Test Label Acc": summary["models"][k]["test"]["label_accuracy"],
+                            "Test Macro F1": summary["models"][k]["test"]["macro_f1"],
+                            "Test Subset Acc": summary["models"][k]["test"]["subset_accuracy"],
+                            "Train Time (s)": summary["models"][k]["train_time_sec"],
+                            "Latency (ms/sent)": summary["models"][k]["latency_ms_per_sentence"],
+                        }
+                        for k in selected_t_keys
+                    ]
                     st.dataframe(pd.DataFrame(quick_rows), use_container_width=True, hide_index=True)
                 except Exception as exc:
-                    st.error(f"Training failed: {exc}")
+                    st.error(f"Transformer training failed: {exc}")
+
+    # Optional: Fast Classical Baselines (3-second CPU training)
+    with st.expander("Optional: Train Fast Classical Baselines (TF-IDF + LogReg / SVM / Naive Bayes / Random Forest)"):
+        st.caption("Trains in ~5 seconds on CPU if you want a non-neural baseline to compare against BERT.")
+        if st.button("Train All 4 Fast Classical Baselines"):
+            prog_cl = st.progress(0.0, text="Training classical baselines...")
+            cl_summary = train_all_models(
+                progress_callback=lambda d, t, m: prog_cl.progress(d / max(t, 1), text=m)
+            )
+            get_cached_classical.clear()
+            st.success(f"Trained 4 classical baselines on {cl_summary['train_size']} rows.")
 
     with st.expander("View Current `.env` File Contents"):
         env_file = get_writable_env_path()
         st.code(env_file.read_text(encoding="utf-8"), language="bash")
 
 # ==================================================================
-# TAB 3: MODELS — 4-MODEL SCORING, PERFORMANCE & DIFFERENCES
+# TAB 3: MODELS — 4 BERT MODELS SCORING, PERFORMANCE & DIFFERENCES
 # ==================================================================
 with tab3:
-    st.subheader("4-Model Benchmark Comparison & Differences")
+    st.subheader("Models Comparison — BERT vs. RoBERTa vs. DeBERTa-v3 vs. SBERT")
 
-    if not ALL_MODELS_METRICS_PATH.exists():
-        st.info(
-            "No 4-model benchmark results found yet. Go to **2. Train Models** and click "
-            "**Save to .env & Train Models** (or run `python python_app/train_simple.py`)."
-        )
-    else:
-        all_data = json.loads(ALL_MODELS_METRICS_PATH.read_text(encoding="utf-8"))
-        models_dict = all_data.get("models", {})
+    tr_metrics_path = get_transformer_metrics_path()
+    has_tr = tr_metrics_path.exists()
+    has_cl = ALL_MODELS_METRICS_PATH.exists()
 
-        if not models_dict:
-            st.warning("Metrics file is empty. Please retrain in Tab 2.")
+    suite_choices = ["BERT-Family Models (BERT, RoBERTa, DeBERTa-v3, SBERT)"]
+    if has_cl:
+        suite_choices.append("Classical ML Baselines (LogReg, SVM, Naive Bayes, Random Forest)")
+
+    selected_suite = st.radio("Model Suite to Inspect:", options=suite_choices, horizontal=True)
+
+    if selected_suite.startswith("BERT-Family"):
+        if not has_tr:
+            st.info(
+                "No BERT-family training results found yet. Go to **2. Train Models** and click "
+                "**Save to .env & Train BERT Models** (or run `python python_app/train_transformers.py`)."
+            )
         else:
-            st.caption(
-                f"Last trained: **{all_data.get('trained_at', 'N/A')}**  |  "
-                f"Dataset rows: **{all_data.get('total_clean_rows', '-')}** "
-                f"(Train: {all_data.get('train_size', '-')}, Test: {all_data.get('test_size', '-')})  |  "
-                f"Threshold: **{all_data.get('env_params', {}).get('default_threshold', 0.50)}**"
+            tr_data = json.loads(tr_metrics_path.read_text(encoding="utf-8"))
+            render_model_comparison_section(
+                tr_data,
+                suite_title="4 BERT-Family Models",
+                show_learning_curves=True,
             )
-
-            # Top 4 Highlight Cards
-            best_f1 = max(models_dict.values(), key=lambda r: r["test"]["macro_f1"])
-            best_acc = max(models_dict.values(), key=lambda r: r["test"]["label_accuracy"])
-            best_sub = max(models_dict.values(), key=lambda r: r["test"]["subset_accuracy"])
-            fastest = min(models_dict.values(), key=lambda r: r["latency_ms_per_sentence"])
-
-            k1, k2, k3, k4 = st.columns(4)
-            k1.metric("Best Macro-F1", f"{best_f1['test']['macro_f1']:.4f}", best_f1["model_name"])
-            k2.metric("Best Label Accuracy", f"{best_acc['test']['label_accuracy']:.4f}", best_acc["model_name"])
-            k3.metric("Best Subset Accuracy", f"{best_sub['test']['subset_accuracy']:.4f}", best_sub["model_name"])
-            k4.metric("Fastest Inference", f"{fastest['latency_ms_per_sentence']:.3f} ms/sent", fastest["model_name"])
-
-            # Full Scoring Parameters Table
-            st.markdown("#### Scoring Parameters Across All 4 Models")
-            split_filter = st.radio(
-                "View Split:",
-                options=["Test Only", "Train vs. Test", "Train Only"],
-                horizontal=True,
-            )
-
-            table_rows = []
-            splits_to_show = ["test"] if split_filter == "Test Only" else (["train"] if split_filter == "Train Only" else ["train", "test"])
-            for res in models_dict.values():
-                for sp in splits_to_show:
-                    m = res[sp]
-                    table_rows.append({
-                        "Model": res["model_name"],
-                        "Family": res.get("family", ""),
-                        "Split": sp.capitalize(),
-                        "Subset Acc": m["subset_accuracy"],
-                        "Label Acc": m["label_accuracy"],
-                        "Macro Precision": m["macro_precision"],
-                        "Macro Recall": m["macro_recall"],
-                        "Macro F1": m["macro_f1"],
-                        "Micro F1": m["micro_f1"],
-                        "Hamming Loss": m["hamming_loss"],
-                        "Train Time (s)": res.get("train_time_sec", 0.0),
-                        "Latency (ms/sent)": res.get("latency_ms_per_sentence", 0.0),
-                    })
-            st.dataframe(pd.DataFrame(table_rows), use_container_width=True, hide_index=True)
-
-            # Side-by-side Performance & Overfitting Charts
-            chart_left, chart_right = st.columns([1.35, 1.0])
-            with chart_left:
-                st.pyplot(plot_4model_benchmark(models_dict))
-            with chart_right:
-                st.pyplot(plot_train_vs_test_gap(models_dict))
-
-            # Per-Dimension F1 Heatmap
-            st.markdown("#### Per-Dimension F1 Breakdown (Where Each Model Differs)")
-            st.pyplot(plot_per_dimension_heatmap(models_dict))
-
-            # Overall Difference Summary (Auto-generated from trained dataset results)
-            st.markdown("#### Overall Difference Between the 4 Models (Based on Your Dataset)")
-            sorted_by_f1 = sorted(models_dict.values(), key=lambda r: r["test"]["macro_f1"], reverse=True)
-            top_m = sorted_by_f1[0]
-            low_m = sorted_by_f1[-1]
-            f1_spread = (top_m["test"]["macro_f1"] - low_m["test"]["macro_f1"]) * 100.0
-
-            # Compute Train - Test overfitting gap per model
-            gaps = [
-                (res["model_name"], round(res["train"]["macro_f1"] - res["test"]["macro_f1"], 4))
-                for res in models_dict.values()
-            ]
-            most_overfit = max(gaps, key=lambda x: x[1])
-            best_generalizer = min(gaps, key=lambda x: abs(x[1]))
-
-            # Per-dimension winners
-            dim_winners = {res["model_name"]: [] for res in models_dict.values()}
-            for dim in LABEL_COLS:
-                winner = max(models_dict.values(), key=lambda r: r["test"]["per_class_f1"].get(dim, 0.0))
-                dim_winners[winner["model_name"]].append(dim)
-
-            summary_bullets = [
-                f"**Overall F1 Leader:** **{top_m['model_name']}** achieved the highest Test Macro-F1 (**{top_m['test']['macro_f1']:.4f}**) and Label Accuracy (**{top_m['test']['label_accuracy']:.4f}**), outperforming **{low_m['model_name']}** (**{low_m['test']['macro_f1']:.4f}**) by **{f1_spread:.2f} percentage points**.",
-                f"**Generalization vs. Overfitting:** **{best_generalizer[0]}** showed the smallest Train–Test Macro-F1 gap (**{best_generalizer[1]:+.4f}**), while **{most_overfit[0]}** had the largest gap (**{most_overfit[1]:+.4f}**), indicating stronger memorization of training phrases.",
-                f"**Speed Trade-Off:** **{fastest['model_name']}** was fastest at inference (**{fastest['latency_ms_per_sentence']:.3f} ms/sentence**, trained in **{fastest['train_time_sec']:.2f}s**).",
-            ]
-            for bullet in summary_bullets:
-                st.markdown(f"- {bullet}")
-
-            # Compact Model Cards explaining each model's role & dimensions won
-            card_cols = st.columns(len(models_dict))
-            for col, res in zip(card_cols, models_dict.values()):
-                gap_val = res["train"]["macro_f1"] - res["test"]["macro_f1"]
-                won_list = dim_winners.get(res["model_name"], [])
-                with col:
-                    st.markdown(f"**{res['model_name']}**")
-                    st.caption(res.get("family", ""))
-                    st.write(res.get("short_desc", ""))
-                    st.caption(
-                        f"Test F1: `{res['test']['macro_f1']:.3f}` · "
-                        f"Train–Test Gap: `{gap_val:+.3f}` · "
-                        f"Dims Won: `{len(won_list)}/10`"
-                    )
-                    if won_list:
-                        st.caption("Strongest on: " + ", ".join(won_list[:4]) + ("..." if len(won_list) > 4 else ""))
-
-            with st.expander("`.env` Parameters Used for This Training Run"):
-                st.json(all_data.get("env_params", {}))
-
-    # Optional: Also display Notebook 02 Transformer Benchmarks & Figures if available
-    nb_metrics_path = NOTEBOOK_ARTIFACTS_DIR / "metrics" / "metrics_summary.json"
-    figures_dir = NOTEBOOK_ARTIFACTS_DIR / "figures"
-    if nb_metrics_path.exists() or (figures_dir.exists() and list(figures_dir.glob("*.png"))):
-        st.divider()
-        with st.expander("Notebook 02/03 Transformer Results & Saved Figures (BERT / RoBERTa / DeBERTa / SBERT)"):
-            if nb_metrics_path.exists():
-                nb_data = json.loads(nb_metrics_path.read_text(encoding="utf-8"))
-                nb_rows = []
-                for _, res in nb_data.get("models", {}).items():
-                    for sp in ["train", "test"]:
-                        m = res[sp]
-                        nb_rows.append({
-                            "Model": res["model"],
-                            "Split": sp.capitalize(),
-                            "Subset Acc": m["subset_accuracy"],
-                            "Label Acc": m["label_accuracy"],
-                            "Macro P": m["macro_precision"],
-                            "Macro R": m["macro_recall"],
-                            "Macro F1": m["macro_f1"],
-                            "Hamming Loss": m["hamming_loss"],
-                        })
-                st.dataframe(pd.DataFrame(nb_rows), use_container_width=True, hide_index=True)
-
-            if figures_dir.exists():
-                for img_path in sorted(figures_dir.glob("*.png")):
-                    st.image(str(img_path), caption=img_path.name, use_container_width=True)
+    else:
+        cl_data = json.loads(ALL_MODELS_METRICS_PATH.read_text(encoding="utf-8"))
+        render_model_comparison_section(
+            cl_data,
+            suite_title="4 Classical ML Baselines",
+            show_learning_curves=False,
+        )
 
 # ==================================================================
 # TAB 4: POWER BI EXPORT & IMPORT GUIDE
@@ -640,7 +756,7 @@ with tab4:
     st.subheader("Export Clean CSV Tables for Power BI")
     st.write(
         "Click below to generate flat, Power-BI-ready CSV files inside `python_app/powerbi_exports/`. "
-        "All 4 trained models' scores are automatically included in `pbi_model_metrics.csv`."
+        "All trained BERT-family models (**BERT, RoBERTa, DeBERTa-v3, SBERT**) are automatically included in `pbi_model_metrics.csv`."
     )
 
     if st.button("Generate Power BI CSV Files", type="primary"):
@@ -671,7 +787,7 @@ with tab4:
 | **KPI Cards** (Avg Mindfulness Index, Total Sentences) | `pbi_dataset_predictions.csv` | `Average of Mindfulness_Index`, `Count of Sentence_ID` |
 | **Mindfulness Dimension Bar Chart** | `pbi_dimension_summary.csv` | Axis: `Dimension` · Values: `True_Positive_Sentences` or `Avg_Predicted_Probability` |
 | **Polarity Donut / Stacked Bar** | `pbi_dataset_predictions.csv` | Legend: `Polarity` · Values: `Count of Sentence_ID` |
-| **4-Model Benchmark Clustered Bar (Train vs Test)** | `pbi_model_metrics.csv` | Axis: `Model` · Legend: `Split` · Values: `Macro_F1`, `Label_Accuracy`, `Subset_Accuracy` |
+| **4-BERT Model Benchmark Clustered Bar (Train vs Test)** | `pbi_model_metrics.csv` | Axis: `Model` · Legend: `Split` · Filter `Suite = BERT-Family Transformer` · Values: `Macro_F1`, `Label_Accuracy`, `Subset_Accuracy` |
 | **3-Author Gita Chapter Trends (Line Chart)** | `pbi_gita_3authors.csv` *(after Notebook 03)* | Axis: `chapter` · Legend: `author` · Values: `Average of mindfulness_index` |
 """
     )

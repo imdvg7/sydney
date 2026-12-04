@@ -57,11 +57,20 @@ def get_writable_env_path() -> Path:
     if not env_path.exists():
         example_path = REPO_ROOT / ".env.example"
         if example_path.exists():
-            # Copy only non-secret project lines or start cleanly from .env.example
             lines = [
                 ln
                 for ln in example_path.read_text(encoding="utf-8").splitlines()
-                if not ln.startswith(("GEMINI_API_KEY=", "APP_URL=", "# GEMINI_API_KEY", "# AI Studio", "# Users configure", "# APP_URL", "# Used for self-referential"))
+                if not ln.startswith(
+                    (
+                        "GEMINI_API_KEY=",
+                        "APP_URL=",
+                        "# GEMINI_API_KEY",
+                        "# AI Studio",
+                        "# Users configure",
+                        "# APP_URL",
+                        "# Used for self-referential",
+                    )
+                )
             ]
             env_path.write_text("\n".join(lines).lstrip() + "\n", encoding="utf-8")
         else:
@@ -124,14 +133,12 @@ def update_env_vars(updates: dict[str, str]) -> Path:
                 continue
         new_lines.append(line)
 
-    # Append any new keys not yet present in `.env`
     for key, val in remaining.items():
         safe_val = val.replace('"', '\\"')
         new_lines.append(f'{key}="{safe_val}"')
 
     env_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
 
-    # Immediately reflect updates in current process environment
     for key, val in updates.items():
         os.environ[key] = str(val)
     return env_path
@@ -147,6 +154,11 @@ def get_env(name: str, default: str = "") -> str:
         if val is not None and val.strip() != "":
             return val.strip()
     return default
+
+
+def get_env_bool(name: str, default: bool = True) -> bool:
+    raw = get_env(name, "true" if default else "false").lower()
+    return raw in {"1", "true", "yes", "on"}
 
 
 def resolve_project_path(raw_path: str) -> Path:
@@ -167,6 +179,9 @@ HOLDOUT_TEST_FILE_NAME = get_env("holdout_test_file_name", "test_dataset.csv")
 
 NOTEBOOK_OUTPUT_ROOT = resolve_project_path(get_env("notebook_output_root", "notebooks/artifacts"))
 SIMPLE_MODEL_DIR = resolve_project_path(get_env("simple_model_dir", "python_app/saved_simple_model"))
+TRANSFORMER_MODELS_DIR = resolve_project_path(
+    get_env("transformer_models_dir", "python_app/saved_transformer_models")
+)
 POWERBI_EXPORT_DIR = resolve_project_path(get_env("powerbi_export_dir", "python_app/powerbi_exports"))
 
 RANDOM_SEED = int(get_env("random_seed", "42"))
@@ -175,13 +190,20 @@ MINDFULNESS_ALPHA = float(get_env("mindfulness_alpha", "0.70"))
 DEFAULT_THRESHOLD = float(get_env("default_threshold", "0.50"))
 
 
+def get_transformer_models_dir() -> Path:
+    """Resolve the active Transformer checkpoint output directory live from `.env`."""
+    load_project_env(override=True)
+    return resolve_project_path(get_env("transformer_models_dir", "python_app/saved_transformer_models"))
+
+
 def get_training_params() -> dict:
-    """Read live training parameters from `.env` (with clean built-in defaults)."""
+    """Read live classical baseline training parameters from `.env`."""
     load_project_env(override=True)
     cw_raw = get_env("class_weight_mode", "balanced").lower()
+    ds_name = get_env("dataset_file_name", "demofile.csv")
     return {
-        "dataset_file_name": get_env("dataset_file_name", "demofile.csv"),
-        "dataset_file_path": get_env("dataset_file_path", f"python_app/files/{get_env('dataset_file_name', 'demofile.csv')}"),
+        "dataset_file_name": ds_name,
+        "dataset_file_path": get_env("dataset_file_path", f"python_app/files/{ds_name}"),
         "random_seed": int(get_env("random_seed", "42")),
         "default_threshold": float(get_env("default_threshold", "0.50")),
         "train_test_size": float(get_env("train_test_size", "0.20")),
@@ -193,6 +215,34 @@ def get_training_params() -> dict:
         "nb_alpha": float(get_env("nb_alpha", "0.5")),
         "rf_n_estimators": int(get_env("rf_n_estimators", "120")),
         "rf_max_depth": int(get_env("rf_max_depth", "20")),
+    }
+
+
+def get_transformer_params() -> dict:
+    """Read live BERT / RoBERTa / DeBERTa / SBERT training parameters from `.env`."""
+    load_project_env(override=True)
+    ds_name = get_env("dataset_file_name", "demofile.csv")
+    return {
+        "dataset_file_name": ds_name,
+        "dataset_file_path": get_env("dataset_file_path", f"python_app/files/{ds_name}"),
+        "transformer_models_dir": get_env("transformer_models_dir", "python_app/saved_transformer_models"),
+        "random_seed": int(get_env("random_seed", "42")),
+        "default_threshold": float(get_env("default_threshold", "0.50")),
+        "train_test_size": float(get_env("train_test_size", "0.20")),
+        "bert_checkpoint": get_env("bert_checkpoint", "bert-base-uncased"),
+        "roberta_checkpoint": get_env("roberta_checkpoint", "roberta-base"),
+        "deberta_checkpoint": get_env("deberta_checkpoint", "microsoft/deberta-v3-small"),
+        "sbert_checkpoint": get_env("sbert_checkpoint", "sentence-transformers/all-MiniLM-L6-v2"),
+        "transformer_epochs": int(get_env("transformer_epochs", "4")),
+        "transformer_batch_size": int(get_env("transformer_batch_size", "8")),
+        "transformer_grad_accum": int(get_env("transformer_grad_accum", "2")),
+        "transformer_max_length": int(get_env("transformer_max_length", "128")),
+        "transformer_lr": float(get_env("transformer_lr", "2e-5")),
+        "transformer_fp16": get_env_bool("transformer_fp16", True),
+        "transformer_grad_ckpt": get_env_bool("transformer_grad_ckpt", True),
+        "sbert_mlp_epochs": int(get_env("sbert_mlp_epochs", "50")),
+        "mindfulness_alpha": float(get_env("mindfulness_alpha", "0.70")),
+        "tune_thresholds": get_env_bool("tune_thresholds", True),
     }
 
 

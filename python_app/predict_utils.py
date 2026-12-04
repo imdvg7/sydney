@@ -2,16 +2,19 @@
 Prediction & Explainability Helpers for the Simple Streamlit App
 ----------------------------------------------------------------
 Supports:
-  1. All 4 Local Models trained via `train_simple.py`:
-     - Logistic Regression
-     - Linear SVM (Calibrated)
-     - Complement Naive Bayes
-     - Random Forest
-  2. Optional Transformer Checkpoints saved by Notebook 02 (BERT / RoBERTa / DeBERTa)
+  1. All 4 Local BERT-Family Models trained via `train_transformers.py`:
+     - BERT (`bert`)
+     - RoBERTa (`roberta`)
+     - DeBERTa-v3 (`deberta`)
+     - SBERT (`sbert` + Canonical Cosine Anchor Bank)
+  2. All 4 Fast Classical Baseline Models trained via `train_simple.py`:
+     - Logistic Regression, Linear SVM, Complement Naive Bayes, Random Forest
+  3. Optional Transformer Checkpoints saved by Notebook 02
 """
 
 import json
 import re
+from pathlib import Path
 
 import joblib
 import numpy as np
@@ -25,14 +28,24 @@ except ImportError:
 from config import (
     DEFAULT_THRESHOLD,
     LABEL_COLS,
+    MINDFULNESS_ALPHA,
     NOTEBOOK_OUTPUT_ROOT,
     SIMPLE_MODEL_DIR,
+    get_transformer_models_dir,
+    get_transformer_params,
 )
 
 SIMPLE_MODEL_PATH = SIMPLE_MODEL_DIR / "simple_model.pkl"
 SIMPLE_METRICS_PATH = SIMPLE_MODEL_DIR / "simple_metrics.json"
 ALL_MODELS_METRICS_PATH = SIMPLE_MODEL_DIR / "all_models_metrics.json"
 NOTEBOOK_ARTIFACTS_DIR = NOTEBOOK_OUTPUT_ROOT
+
+TRANSFORMER_MODEL_ORDER = [
+    ("bert", "BERT"),
+    ("roberta", "RoBERTa"),
+    ("deberta", "DeBERTa-v3"),
+    ("sbert", "SBERT"),
+]
 
 LOCAL_MODEL_ORDER = [
     ("logistic_regression", "Logistic Regression"),
@@ -54,17 +67,245 @@ def get_polarity(sentence: str) -> tuple[str, float]:
     return "Neutral", round(score, 3)
 
 
-def compute_mindfulness_index(probs: dict[str, float]) -> float:
+def compute_mindfulness_index(
+    probs: dict[str, float],
+    sbert_sim: dict[str, float] | None = None,
+    alpha: float = MINDFULNESS_ALPHA,
+) -> float:
     """
-    Simple scalar Mindfulness Index (0 to 100):
-    Average confidence across the 10 mindfulness dimensions * 100.
+    Composite Mindfulness Index (0 to 100):
+      - If SBERT cosine anchor alignment `s_i` is available:
+          MI(x) = 100 * mean_i( alpha * p_i + (1 - alpha) * s_i )
+      - Otherwise:
+          MI(x) = 100 * mean_i( p_i )
     """
-    vals = list(probs.values())
-    return round(100.0 * float(np.mean(vals)), 2)
+    p_vals = np.array([probs[c] for c in LABEL_COLS], dtype=np.float32)
+    if sbert_sim is not None:
+        s_vals = np.array([sbert_sim[c] for c in LABEL_COLS], dtype=np.float32)
+        fused = alpha * p_vals + (1.0 - alpha) * s_vals
+        return round(float(100.0 * np.mean(fused)), 2)
+    return round(float(100.0 * np.mean(p_vals)), 2)
 
 
+# ------------------------------------------------------------------
+# 1. Local BERT-Family Transformer Models (python_app/saved_transformer_models/)
+# ------------------------------------------------------------------
+def list_trained_transformer_models() -> list[tuple[str, str]]:
+    """Return [(key, display_name)] for all trained BERT/RoBERTa/DeBERTa/SBERT models."""
+    t_dir = get_transformer_models_dir()
+    if not t_dir.exists():
+        return []
+    found = []
+    for key, name in TRANSFORMER_MODEL_ORDER:
+        sub = t_dir / key
+        weight_file = sub / ("mlp_head.pt" if key == "sbert" else "model_state.pt")
+        if weight_file.exists() and (sub / "bundle_meta.json").exists():
+            found.append((key, name))
+    return found
+
+
+def load_trained_transformer(model_key: str) -> dict:
+    """
+    Load one trained BERT/RoBERTa/DeBERTa/SBERT model into memory.
+    Uses eager attention for BERT/RoBERTa/DeBERTa so self-attention highlights always work cleanly.
+    """
+    import torch
+    from train_transformers import (
+        build_sbert_mlp_head,
+        build_transformer_classifier,
+        clear_vram,
+        load_safe_tokenizer,
+        safe_torch_load,
+    )
+
+    clear_vram()
+    t_dir = get_transformer_models_dir()
+    bundle_dir = t_dir / model_key
+    meta = json.loads((bundle_dir / "bundle_meta.json").read_text(encoding="utf-8"))
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    if model_key == "sbert":
+        from sentence_transformers import SentenceTransformer
+
+        encoder = SentenceTransformer(meta["checkpoint"], device=str(device))
+        mlp = build_sbert_mlp_head(
+            in_dim=int(meta.get("embed_dim", 384)),
+            hidden_dim=int(meta.get("hidden_dim", 256)),
+            num_labels=len(meta["label_cols"]),
+            dropout_rate=float(meta.get("dropout_rate", 0.25)),
+        )
+        mlp.load_state_dict(safe_torch_load(bundle_dir / "mlp_head.pt", map_location=device))
+        mlp.to(device).eval()
+
+        anchor_path = t_dir / "sbert_anchors.npz"
+        anchors = np.load(anchor_path, allow_pickle=True)["anchors"].astype(np.float32) if anchor_path.exists() else None
+        return {
+            "kind": "sbert",
+            "model_key": "sbert",
+            "meta": meta,
+            "encoder": encoder,
+            "mlp": mlp,
+            "anchors": anchors,
+            "device": device,
+        }
+
+    tokenizer = load_safe_tokenizer(bundle_dir)
+    model = build_transformer_classifier(
+        checkpoint=meta["checkpoint"],
+        num_labels=len(meta["label_cols"]),
+        pool_strategy=meta["pool_strategy"],
+        dropout_rate=float(meta.get("dropout_rate", 0.1)),
+        gradient_checkpointing=False,
+        eager_attention=True,
+    )
+    model.load_state_dict(safe_torch_load(bundle_dir / "model_state.pt", map_location=device))
+    model.to(device).eval()
+    return {
+        "kind": "encoder",
+        "model_key": model_key,
+        "meta": meta,
+        "model": model,
+        "tokenizer": tokenizer,
+        "device": device,
+    }
+
+
+def _extract_attention_words(model, tokenizer, enc: dict) -> list[tuple[str, float]]:
+    """Extract last-layer [CLS] self-attention scores merged cleanly into whole words."""
+    import torch
+
+    with torch.no_grad():
+        out = model(**enc, output_attentions=True)
+
+    attentions = out.get("attentions")
+    if not attentions:
+        return []
+
+    last_attn = attentions[-1][0].mean(dim=0)  # (seq_len, seq_len)
+    cls_scores = last_attn[0].float().cpu().numpy()
+    tokens = tokenizer.convert_ids_to_tokens(enc["input_ids"][0].cpu().tolist())
+    special = set(tokenizer.all_special_tokens)
+
+    words: list[str] = []
+    scores: list[float] = []
+    for tok, sc in zip(tokens, cls_scores):
+        if tok in special:
+            continue
+        if tok.startswith("##"):
+            if words:
+                words[-1] += tok[2:]
+                scores[-1] = max(scores[-1], float(sc))
+        elif tok.startswith("▁") or tok.startswith("Ġ"):
+            clean_tok = tok[1:]
+            if clean_tok:
+                words.append(clean_tok)
+                scores.append(float(sc))
+        elif not words or re.match(r"^[.,;:!?'\"()\-]+$", tok):
+            words.append(tok)
+            scores.append(float(sc))
+        else:
+            words[-1] += tok
+            scores[-1] = max(scores[-1], float(sc))
+
+    # Filter pure punctuation & normalize to [0, 1]
+    filtered = [(w, s) for w, s in zip(words, scores) if re.search(r"[A-Za-z0-9]", w)]
+    if not filtered:
+        return []
+    arr = np.array([s for _, s in filtered], dtype=np.float32)
+    if arr.max() - arr.min() > 1e-9:
+        arr = (arr - arr.min()) / (arr.max() - arr.min())
+    ranked = sorted(zip([w for w, _ in filtered], arr.tolist()), key=lambda x: x[1], reverse=True)
+    return [(w, round(float(s), 4)) for w, s in ranked[:8]]
+
+
+def predict_with_loaded_transformer(
+    sentence: str,
+    loaded_bundle: dict,
+    threshold_override: float | None = None,
+) -> dict:
+    """Run inference + attention/semantic explainability on a loaded BERT/RoBERTa/DeBERTa/SBERT bundle."""
+    import torch
+
+    meta = loaded_bundle["meta"]
+    labels = meta["label_cols"]
+    device = loaded_bundle["device"]
+    saved_thresholds = meta.get("thresholds", {})
+    alpha = float(get_transformer_params().get("mindfulness_alpha", MINDFULNESS_ALPHA))
+
+    sbert_sim_dict = None
+    top_words: list[tuple[str, float]] = []
+
+    if loaded_bundle["kind"] == "sbert":
+        encoder = loaded_bundle["encoder"]
+        mlp = loaded_bundle["mlp"]
+        anchors = loaded_bundle.get("anchors")
+
+        emb = encoder.encode([sentence], normalize_embeddings=True, show_progress_bar=False)
+        with torch.no_grad():
+            probs_arr = torch.sigmoid(mlp(torch.tensor(emb, dtype=torch.float32, device=device)))[0].cpu().numpy()
+
+        if anchors is not None:
+            sim_arr = np.clip((emb @ anchors.T)[0], 0.0, 1.0)
+            sbert_sim_dict = {col: round(float(s), 4) for col, s in zip(labels, sim_arr)}
+
+        # Word-level semantic cosine contribution against top predicted anchor
+        top_idx = int(np.argmax(probs_arr))
+        cand_words = list(dict.fromkeys(w for w in re.findall(r"[A-Za-z]{3,}", sentence)))
+        if cand_words and anchors is not None:
+            w_embs = encoder.encode(cand_words, normalize_embeddings=True, show_progress_bar=False)
+            w_sims = np.clip(w_embs @ anchors[top_idx], 0.0, 1.0)
+            top_words = sorted(
+                [(w, round(float(s), 4)) for w, s in zip(cand_words, w_sims)],
+                key=lambda x: x[1],
+                reverse=True,
+            )[:8]
+    else:
+        model = loaded_bundle["model"]
+        tokenizer = loaded_bundle["tokenizer"]
+        enc = tokenizer(
+            sentence,
+            truncation=True,
+            max_length=int(meta.get("max_length", 128)),
+            return_tensors="pt",
+        )
+        enc = {k: v.to(device) for k, v in enc.items()}
+        with torch.no_grad():
+            logits = model(**enc, output_attentions=False)["logits"]
+            probs_arr = torch.sigmoid(logits)[0].cpu().numpy()
+
+        top_words = _extract_attention_words(model, tokenizer, enc)
+
+    probs = {col: round(float(p), 4) for col, p in zip(labels, probs_arr)}
+    if threshold_override is not None:
+        active_labels = [col for col, p in probs.items() if p >= threshold_override]
+    else:
+        active_labels = [col for col, p in probs.items() if p >= float(saved_thresholds.get(col, 0.50))]
+
+    top_label = max(probs, key=probs.get)
+    polarity, vader_score = get_polarity(sentence)
+    mi_score = compute_mindfulness_index(probs, sbert_sim=sbert_sim_dict, alpha=alpha)
+
+    return {
+        "sentence": sentence,
+        "model_used": f"{meta['display_name']} ({meta['checkpoint']})",
+        "probabilities": probs,
+        "sbert_alignment": sbert_sim_dict,
+        "active_labels": active_labels,
+        "top_label": top_label,
+        "mindfulness_index": mi_score,
+        "mi_mode": "Composite (Classifier + SBERT Anchors)" if sbert_sim_dict else "Classifier Probability Mean",
+        "polarity": polarity,
+        "vader_compound": vader_score,
+        "top_words": top_words,
+        "explain_metric": "Cosine Similarity to Anchor" if loaded_bundle["kind"] == "sbert" else "Normalized Self-Attention",
+    }
+
+
+# ------------------------------------------------------------------
+# 2. Fast Classical ML Baseline Models (python_app/saved_simple_model/)
+# ------------------------------------------------------------------
 def list_trained_local_models() -> list[tuple[str, str]]:
-    """Return [(model_key, display_name)] for all trained `.pkl` models on disk."""
+    """Return [(model_key, display_name)] for all trained classical `.pkl` models on disk."""
     found = []
     for key, name in LOCAL_MODEL_ORDER:
         if (SIMPLE_MODEL_DIR / f"model_{key}.pkl").exists():
@@ -75,7 +316,7 @@ def list_trained_local_models() -> list[tuple[str, str]]:
 
 
 def load_trained_model(model_key: str = "logistic_regression") -> dict:
-    """Load a specific trained local model bundle (auto-trains all 4 if none exist)."""
+    """Load a specific trained classical baseline bundle (auto-trains if missing)."""
     model_path = SIMPLE_MODEL_DIR / f"model_{model_key}.pkl"
     if model_path.exists():
         return joblib.load(model_path)
@@ -83,6 +324,7 @@ def load_trained_model(model_key: str = "logistic_regression") -> dict:
         return joblib.load(SIMPLE_MODEL_PATH)
 
     from train_simple import train_all_models
+
     train_all_models()
     if model_path.exists():
         return joblib.load(model_path)
@@ -90,12 +332,10 @@ def load_trained_model(model_key: str = "logistic_regression") -> dict:
 
 
 def load_simple_model() -> dict:
-    """Backward-compatible loader returning Logistic Regression (or first available model)."""
     return load_trained_model("logistic_regression")
 
 
 def _extract_word_contributions(pipeline, sentence: str, top_idx: int) -> list[tuple[str, float]]:
-    """Compute top influential words for any of the 4 scikit-learn model families."""
     tfidf = pipeline.named_steps["tfidf"]
     ovr_clf = pipeline.named_steps["clf"]
     est = ovr_clf.estimators_[top_idx]
@@ -104,10 +344,8 @@ def _extract_word_contributions(pipeline, sentence: str, top_idx: int) -> list[t
     feature_names = tfidf.get_feature_names_out()
 
     weights = None
-    # 1) Logistic Regression
     if hasattr(est, "coef_"):
         weights = est.coef_[0]
-    # 2) CalibratedClassifierCV wrapping LinearSVC
     elif hasattr(est, "calibrated_classifiers_") and est.calibrated_classifiers_:
         coef_list = [
             cc.estimator.coef_[0]
@@ -116,11 +354,9 @@ def _extract_word_contributions(pipeline, sentence: str, top_idx: int) -> list[t
         ]
         if coef_list:
             weights = np.mean(coef_list, axis=0)
-    # 3) Complement Naive Bayes (positive vs complement log-prob ratio)
     elif hasattr(est, "feature_log_prob_"):
         log_probs = est.feature_log_prob_
         weights = log_probs[1] - log_probs[0] if log_probs.shape[0] > 1 else -log_probs[0]
-    # 4) Random Forest feature importances
     elif hasattr(est, "feature_importances_"):
         weights = est.feature_importances_
 
@@ -134,7 +370,6 @@ def _extract_word_contributions(pipeline, sentence: str, top_idx: int) -> list[t
 
 
 def predict_with_simple_model(sentence: str, bundle: dict, threshold: float = DEFAULT_THRESHOLD) -> dict:
-    """Predict 10 mindfulness probabilities and top influential words for any local model bundle."""
     pipeline = bundle["pipeline"]
     labels = bundle.get("label_cols", LABEL_COLS)
     model_name = bundle.get("display_name", "Logistic Regression")
@@ -152,17 +387,22 @@ def predict_with_simple_model(sentence: str, bundle: dict, threshold: float = DE
         "sentence": sentence,
         "model_used": model_name,
         "probabilities": probs,
+        "sbert_alignment": None,
         "active_labels": active_labels,
         "top_label": top_label,
         "mindfulness_index": compute_mindfulness_index(probs),
+        "mi_mode": "Classifier Probability Mean",
         "polarity": polarity,
         "vader_compound": vader_score,
         "top_words": word_scores,
+        "explain_metric": "TF-IDF Weight Contribution",
     }
 
 
+# ------------------------------------------------------------------
+# 3. Optional Notebook 02 Transformer Checkpoints
+# ------------------------------------------------------------------
 def list_available_notebook_models() -> list[str]:
-    """Check if BERT/RoBERTa/DeBERTa checkpoints exist from Notebook 02."""
     models_dir = NOTEBOOK_ARTIFACTS_DIR / "saved_models"
     if not models_dir.exists():
         return []
@@ -174,67 +414,30 @@ def list_available_notebook_models() -> list[str]:
 
 
 def predict_with_notebook_transformer(sentence: str, run_key: str) -> dict:
-    """
-    Optional: Run inference using a fine-tuned PyTorch transformer from Notebook 02.
-    Requires torch and transformers to be installed.
-    """
     import torch
-    import torch.nn as nn
-    from transformers import AutoConfig, AutoModel, AutoTokenizer
+    from train_transformers import build_transformer_classifier, load_safe_tokenizer, safe_torch_load
 
     bundle_dir = NOTEBOOK_ARTIFACTS_DIR / "saved_models" / run_key
     meta = json.loads((bundle_dir / "bundle_meta.json").read_text(encoding="utf-8"))
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    class _SimpleTransformerWrapper(nn.Module):
-        def __init__(self, checkpoint, num_labels, pool_strategy, dropout_rate):
-            super().__init__()
-            self.pool_strategy = pool_strategy
-            cfg = AutoConfig.from_pretrained(checkpoint)
-            self.encoder = AutoModel.from_pretrained(checkpoint, config=cfg)
-            self.dropout = nn.Dropout(dropout_rate) if dropout_rate > 0 else nn.Identity()
-            self.classifier = nn.Linear(cfg.hidden_size, num_labels)
-
-        def forward(self, input_ids, attention_mask, token_type_ids=None):
-            kwargs = {"input_ids": input_ids, "attention_mask": attention_mask, "return_dict": True}
-            if token_type_ids is not None and "token_type_ids" in self.encoder.forward.__code__.co_varnames:
-                kwargs["token_type_ids"] = token_type_ids
-            hidden = self.encoder(**kwargs).last_hidden_state
-            if self.pool_strategy == "mean":
-                mask = attention_mask.unsqueeze(-1).float()
-                pooled = (hidden * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1e-9)
-            else:
-                pooled = hidden[:, 0, :]
-            return self.classifier(self.dropout(pooled))
-
-    tokenizer = AutoTokenizer.from_pretrained(bundle_dir)
-    model = _SimpleTransformerWrapper(
-        meta["checkpoint"], len(meta["label_cols"]), meta["pool_strategy"], meta["dropout_rate"]
+    tokenizer = load_safe_tokenizer(bundle_dir)
+    model = build_transformer_classifier(
+        checkpoint=meta["checkpoint"],
+        num_labels=len(meta["label_cols"]),
+        pool_strategy=meta["pool_strategy"],
+        dropout_rate=float(meta.get("dropout_rate", 0.1)),
+        eager_attention=True,
     )
-    model.load_state_dict(torch.load(bundle_dir / "model_state.pt", map_location=device))
+    model.load_state_dict(safe_torch_load(bundle_dir / "model_state.pt", map_location=device))
     model.to(device).eval()
 
-    enc = tokenizer(sentence, truncation=True, max_length=meta.get("max_length", 128), return_tensors="pt")
-    enc = {k: v.to(device) for k, v in enc.items()}
-    with torch.no_grad():
-        probs_arr = torch.sigmoid(model(**enc))[0].cpu().numpy()
-
-    labels = meta["label_cols"]
-    thresholds = meta.get("thresholds", {})
-    probs = {col: round(float(p), 4) for col, p in zip(labels, probs_arr)}
-    active_labels = [col for col, p in probs.items() if p >= thresholds.get(col, 0.50)]
-    top_label = max(probs, key=probs.get)
-
-    tokens = [w for w in re.findall(r"[A-Za-z]{4,}", sentence.lower())][:8]
-    polarity, vader_score = get_polarity(sentence)
-    return {
-        "sentence": sentence,
-        "model_used": f"{meta['display_name']} ({meta['checkpoint']})",
-        "probabilities": probs,
-        "active_labels": active_labels,
-        "top_label": top_label,
-        "mindfulness_index": compute_mindfulness_index(probs),
-        "polarity": polarity,
-        "vader_compound": vader_score,
-        "top_words": [(tok, probs[top_label]) for tok in tokens],
+    loaded_bundle = {
+        "kind": "encoder",
+        "model_key": run_key,
+        "meta": meta,
+        "model": model,
+        "tokenizer": tokenizer,
+        "device": device,
     }
+    return predict_with_loaded_transformer(sentence, loaded_bundle, threshold_override=None)
