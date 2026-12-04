@@ -1,39 +1,124 @@
 """
-Simple Multi-Label Baseline Trainer (College Project Edition)
--------------------------------------------------------------
-Trains a fast, easy-to-explain TF-IDF + Logistic Regression model on the
-10-label Bhagavad Gita Mindfulness dataset (~3 seconds on CPU).
+Multi-Model Trainer (4 Fast Models — Reads Parameters Directly from `.env`)
+---------------------------------------------------------------------------
+Trains and compares 4 distinct, easy-to-explain multi-label models on the
+10-label Bhagavad Gita Mindfulness dataset (~5-10 seconds total on CPU):
+  1. Logistic Regression       (Linear probabilistic classifier)
+  2. Linear SVM (Calibrated)   (Max-margin hyperplane + probability calibration)
+  3. Complement Naive Bayes    (Fast generative text model for imbalanced classes)
+  4. Random Forest             (Non-linear decision tree ensemble)
 
-Run:
+All training parameters are loaded live from the root `.env` file via `config.py`.
+
+Run from CLI:
     python python_app/train_simple.py
+Or trigger directly from the Streamlit "2. Train Models" tab.
 """
 
 import json
-from pathlib import Path
+import time
+from datetime import datetime
+from typing import Callable
 
 import joblib
 import numpy as np
 import pandas as pd
+from sklearn.calibration import CalibratedClassifierCV
+from sklearn.ensemble import RandomForestClassifier
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score, f1_score, hamming_loss, precision_score, recall_score
 from sklearn.model_selection import train_test_split
 from sklearn.multiclass import OneVsRestClassifier
+from sklearn.naive_bayes import ComplementNB
 from sklearn.pipeline import Pipeline
+from sklearn.svm import LinearSVC
 
 from config import (
     LABEL_COLS,
-    RANDOM_SEED,
     SIMPLE_MODEL_DIR,
     find_dataset_csv,
+    get_training_params,
 )
 
 OUTPUT_DIR = SIMPLE_MODEL_DIR
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
+ALL_MODELS_METRICS_PATH = OUTPUT_DIR / "all_models_metrics.json"
 
-def evaluate_split(y_true: np.ndarray, y_pred: np.ndarray) -> dict:
-    """Compute standard multi-label classification metrics."""
+MODEL_CATALOG = {
+    "logistic_regression": {
+        "display_name": "Logistic Regression",
+        "family": "Linear Probabilistic",
+        "short_desc": "Learns weighted word/phrase coefficients with calibrated sigmoid probabilities.",
+    },
+    "linear_svm": {
+        "display_name": "Linear SVM (Calibrated)",
+        "family": "Maximum-Margin Linear",
+        "short_desc": "Finds maximum-margin separating hyperplanes with Platt probability calibration.",
+    },
+    "naive_bayes": {
+        "display_name": "Complement Naive Bayes",
+        "family": "Generative Probabilistic",
+        "short_desc": "Fast word-frequency probabilistic model tailored for imbalanced text labels.",
+    },
+    "random_forest": {
+        "display_name": "Random Forest",
+        "family": "Non-Linear Tree Ensemble",
+        "short_desc": "Ensemble of decision trees capturing non-linear word combinations.",
+    },
+}
+
+
+def build_model_pipeline(model_key: str, params: dict) -> Pipeline:
+    """Construct a clean 2-step TF-IDF + multi-label classifier using `.env` parameters."""
+    cw = "balanced" if params["class_weight_mode"] == "balanced" else None
+    seed = int(params["random_seed"])
+    tfidf = TfidfVectorizer(
+        ngram_range=(1, int(params["tfidf_ngram_max"])),
+        max_features=int(params["tfidf_max_features"]),
+        stop_words="english",
+    )
+
+    if model_key == "logistic_regression":
+        clf = OneVsRestClassifier(
+            LogisticRegression(
+                max_iter=1000,
+                class_weight=cw,
+                C=float(params["logreg_c"]),
+                random_state=seed,
+            )
+        )
+    elif model_key == "linear_svm":
+        base_svm = LinearSVC(
+            class_weight=cw,
+            C=float(params["svm_c"]),
+            max_iter=3000,
+            random_state=seed,
+        )
+        clf = OneVsRestClassifier(CalibratedClassifierCV(estimator=base_svm, cv=3))
+    elif model_key == "naive_bayes":
+        clf = OneVsRestClassifier(ComplementNB(alpha=float(params["nb_alpha"])))
+    elif model_key == "random_forest":
+        max_depth = int(params["rf_max_depth"])
+        clf = OneVsRestClassifier(
+            RandomForestClassifier(
+                n_estimators=int(params["rf_n_estimators"]),
+                max_depth=max_depth if max_depth > 0 else None,
+                class_weight=cw,
+                random_state=seed,
+                n_jobs=-1,
+            )
+        )
+    else:
+        raise ValueError(f"Unknown model_key: {model_key}")
+
+    return Pipeline([("tfidf", tfidf), ("clf", clf)])
+
+
+def evaluate_split(y_true: np.ndarray, y_prob: np.ndarray, threshold: float = 0.50) -> dict:
+    """Compute standard multi-label classification metrics at the configured threshold."""
+    y_pred = (y_prob >= threshold).astype(int)
     h_loss = float(hamming_loss(y_true, y_pred))
     return {
         "subset_accuracy": round(float(accuracy_score(y_true, y_pred)), 4),
@@ -50,57 +135,136 @@ def evaluate_split(y_true: np.ndarray, y_pred: np.ndarray) -> dict:
     }
 
 
-def main():
+def train_all_models(
+    selected_keys: list[str] | None = None,
+    progress_callback: Callable[[int, int, str], None] | None = None,
+) -> dict:
+    """
+    Train and evaluate all selected models using live `.env` parameters.
+    Saves each model `.pkl` and writes `all_models_metrics.json` (+ `simple_metrics.json`).
+    """
+    params = get_training_params()
+    keys_to_train = selected_keys or list(MODEL_CATALOG.keys())
+
     csv_path = find_dataset_csv()
     print(f"Loading dataset: {csv_path}")
 
     df = pd.read_csv(csv_path, encoding="utf-8-sig")
     df["Sentence"] = df["Sentence"].astype(str).str.strip()
-
-    # Remove exact duplicate sentences so train and test stay clean
     df = df.drop_duplicates(subset=["Sentence"]).reset_index(drop=True)
 
     # Convert explicitly to NumPy arrays (avoids pandas 3.0 ArrowStringArray error in train_test_split)
     X = df["Sentence"].to_numpy(dtype=object)
     y = df[LABEL_COLS].to_numpy(dtype=int)
 
-    # Simple 80% Train / 20% Test split
     X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=0.20, random_state=RANDOM_SEED
+        X,
+        y,
+        test_size=float(params["train_test_size"]),
+        random_state=int(params["random_seed"]),
     )
 
-    # Clean 2-step pipeline: TF-IDF word features -> 10 binary Logistic Regressions
-    pipeline = Pipeline([
-        ("tfidf", TfidfVectorizer(ngram_range=(1, 2), max_features=4000, stop_words="english")),
-        ("clf", OneVsRestClassifier(LogisticRegression(max_iter=1000, class_weight="balanced", C=2.0))),
-    ])
+    threshold = float(params["default_threshold"])
 
-    print(f"Training TF-IDF + Logistic Regression on {len(X_train)} sentences...")
-    pipeline.fit(X_train, y_train)
+    # Preserve previously trained models if training only a subset
+    existing_models = {}
+    if ALL_MODELS_METRICS_PATH.exists():
+        try:
+            existing_models = json.loads(ALL_MODELS_METRICS_PATH.read_text(encoding="utf-8")).get("models", {})
+        except Exception:
+            existing_models = {}
 
-    train_pred = pipeline.predict(X_train)
-    test_pred = pipeline.predict(X_test)
+    results_models = dict(existing_models)
+    total = len(keys_to_train)
 
-    metrics = {
-        "model_name": "TF-IDF + Logistic Regression (Simple Baseline)",
+    for idx, key in enumerate(keys_to_train, start=1):
+        meta = MODEL_CATALOG[key]
+        if progress_callback:
+            progress_callback(idx - 1, total, f"Training {meta['display_name']} ({idx}/{total})...")
+        print(f"[{idx}/{total}] Training {meta['display_name']}...")
+
+        pipeline = build_model_pipeline(key, params)
+
+        t0 = time.perf_counter()
+        pipeline.fit(X_train, y_train)
+        train_time_sec = round(time.perf_counter() - t0, 3)
+
+        train_probs = pipeline.predict_proba(X_train)
+
+        t_inf = time.perf_counter()
+        test_probs = pipeline.predict_proba(X_test)
+        latency_ms = round(((time.perf_counter() - t_inf) * 1000.0) / max(len(X_test), 1), 3)
+
+        train_metrics = evaluate_split(y_train, train_probs, threshold=threshold)
+        test_metrics = evaluate_split(y_test, test_probs, threshold=threshold)
+
+        bundle = {
+            "model_key": key,
+            "display_name": meta["display_name"],
+            "family": meta["family"],
+            "pipeline": pipeline,
+            "label_cols": LABEL_COLS,
+            "params": params,
+        }
+        joblib.dump(bundle, OUTPUT_DIR / f"model_{key}.pkl")
+
+        # Keep legacy `simple_model.pkl` updated with Logistic Regression for backward compatibility
+        if key == "logistic_regression" or not (OUTPUT_DIR / "simple_model.pkl").exists():
+            joblib.dump(bundle, OUTPUT_DIR / "simple_model.pkl")
+
+        results_models[key] = {
+            "model_key": key,
+            "model_name": meta["display_name"],
+            "family": meta["family"],
+            "short_desc": meta["short_desc"],
+            "train_time_sec": train_time_sec,
+            "latency_ms_per_sentence": latency_ms,
+            "train": train_metrics,
+            "test": test_metrics,
+        }
+
+        print(
+            f"   -> Test Label Acc: {test_metrics['label_accuracy']:.4f} | "
+            f"Test Macro-F1: {test_metrics['macro_f1']:.4f} | "
+            f"Subset Acc: {test_metrics['subset_accuracy']:.4f} | "
+            f"Train Time: {train_time_sec:.2f}s"
+        )
+
+    if progress_callback:
+        progress_callback(total, total, "Training complete!")
+
+    summary_payload = {
+        "trained_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "dataset_path": str(csv_path),
+        "total_clean_rows": int(len(df)),
         "train_size": int(len(X_train)),
         "test_size": int(len(X_test)),
         "label_cols": LABEL_COLS,
-        "train": evaluate_split(y_train, train_pred),
-        "test": evaluate_split(y_test, test_pred),
+        "env_params": params,
+        "models": results_models,
     }
 
-    # Save model bundle and metrics JSON
-    joblib.dump({"pipeline": pipeline, "label_cols": LABEL_COLS}, OUTPUT_DIR / "simple_model.pkl")
-    with open(OUTPUT_DIR / "simple_metrics.json", "w", encoding="utf-8") as f:
-        json.dump(metrics, f, indent=2)
+    ALL_MODELS_METRICS_PATH.write_text(json.dumps(summary_payload, indent=2), encoding="utf-8")
 
-    print("Done! Saved model to:", OUTPUT_DIR / "simple_model.pkl")
-    print(
-        f"Test Label Accuracy: {metrics['test']['label_accuracy']:.4f} | "
-        f"Test Macro-F1: {metrics['test']['macro_f1']:.4f} | "
-        f"Subset Accuracy: {metrics['test']['subset_accuracy']:.4f}"
-    )
+    # Keep legacy simple_metrics.json synced with Logistic Regression (or first model)
+    primary_key = "logistic_regression" if "logistic_regression" in results_models else next(iter(results_models))
+    primary_res = results_models[primary_key]
+    legacy_metrics = {
+        "model_name": primary_res["model_name"],
+        "train_size": summary_payload["train_size"],
+        "test_size": summary_payload["test_size"],
+        "label_cols": LABEL_COLS,
+        "train": primary_res["train"],
+        "test": primary_res["test"],
+    }
+    (OUTPUT_DIR / "simple_metrics.json").write_text(json.dumps(legacy_metrics, indent=2), encoding="utf-8")
+
+    print(f"\nSaved {len(results_models)} models & metrics to: {OUTPUT_DIR}")
+    return summary_payload
+
+
+def main():
+    train_all_models()
 
 
 if __name__ == "__main__":

@@ -4,8 +4,8 @@ Shared Configuration Loader for BOTH `python_app/` and `notebooks/`
 Reads constants from the single root `.env` file (and automatically falls back
 to `.env.example` right after `git clone` so everything runs out of the box).
 
-Change `dataset_file_name` or `dataset_file_path` in `.env` once, and every
-Python script and Jupyter notebook picks it up automatically.
+Also provides `update_env_vars()` so the Streamlit "Train Models" tab can write
+training parameters directly into `.env`, keeping `.env` the single source of truth.
 """
 
 import os
@@ -46,15 +46,35 @@ def _parse_env_file(path: Path) -> dict[str, str]:
         val = val.strip()
         if len(val) >= 2 and val[0] == val[-1] and val[0] in {"'", '"'}:
             val = val[1:-1]
-        # Expand ${other_var} references using already-parsed keys or os.environ
         val = _VAR_REF_RE.sub(lambda m: values.get(m.group(1), os.environ.get(m.group(1), m.group(0))), val)
         values[key] = val
     return values
 
 
-def load_project_env() -> Path | None:
+def get_writable_env_path() -> Path:
+    """Return the root `.env` path (creates it from `.env.example` if missing)."""
+    env_path = REPO_ROOT / ".env"
+    if not env_path.exists():
+        example_path = REPO_ROOT / ".env.example"
+        if example_path.exists():
+            # Copy only non-secret project lines or start cleanly from .env.example
+            lines = [
+                ln
+                for ln in example_path.read_text(encoding="utf-8").splitlines()
+                if not ln.startswith(("GEMINI_API_KEY=", "APP_URL=", "# GEMINI_API_KEY", "# AI Studio", "# Users configure", "# APP_URL", "# Used for self-referential"))
+            ]
+            env_path.write_text("\n".join(lines).lstrip() + "\n", encoding="utf-8")
+        else:
+            env_path.write_text(
+                'dataset_file_name="demofile.csv"\ndataset_file_path="python_app/files/demofile.csv"\n',
+                encoding="utf-8",
+            )
+    return env_path
+
+
+def load_project_env(override: bool = False) -> Path | None:
     """
-    Load shared project constants into os.environ (without overwriting explicit OS vars).
+    Load shared project constants into os.environ.
     Search priority:
       1. Current working directory `.env` (optional local override)
       2. Repo root `.env` (primary shared config for python_app + notebooks)
@@ -67,19 +87,54 @@ def load_project_env() -> Path | None:
         REPO_ROOT / ".env.example",
     ]
 
-    # Prefer python-dotenv if installed, always backed by our built-in parser
     loaded_from: Path | None = None
     for env_path in candidates:
         if env_path.exists():
             parsed = _parse_env_file(env_path)
             for k, v in parsed.items():
-                os.environ.setdefault(k, v)
+                if override:
+                    os.environ[k] = v
+                else:
+                    os.environ.setdefault(k, v)
             if loaded_from is None:
                 loaded_from = env_path
-            # Stop after loading the first real .env (or fallback .env.example)
             if env_path.name == ".env":
                 break
     return loaded_from
+
+
+def update_env_vars(updates: dict[str, str]) -> Path:
+    """
+    Write/update key="value" entries in the root `.env` file while preserving
+    existing comments and untouched constants, then reload into `os.environ`.
+    """
+    env_path = get_writable_env_path()
+    existing_lines = env_path.read_text(encoding="utf-8").splitlines()
+
+    remaining = {k: str(v) for k, v in updates.items()}
+    new_lines: list[str] = []
+
+    for line in existing_lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            key = stripped.split("=", 1)[0].strip()
+            if key in remaining:
+                val = remaining.pop(key).replace('"', '\\"')
+                new_lines.append(f'{key}="{val}"')
+                continue
+        new_lines.append(line)
+
+    # Append any new keys not yet present in `.env`
+    for key, val in remaining.items():
+        safe_val = val.replace('"', '\\"')
+        new_lines.append(f'{key}="{safe_val}"')
+
+    env_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+
+    # Immediately reflect updates in current process environment
+    for key, val in updates.items():
+        os.environ[key] = str(val)
+    return env_path
 
 
 ACTIVE_ENV_FILE = load_project_env()
@@ -120,23 +175,49 @@ MINDFULNESS_ALPHA = float(get_env("mindfulness_alpha", "0.70"))
 DEFAULT_THRESHOLD = float(get_env("default_threshold", "0.50"))
 
 
+def get_training_params() -> dict:
+    """Read live training parameters from `.env` (with clean built-in defaults)."""
+    load_project_env(override=True)
+    cw_raw = get_env("class_weight_mode", "balanced").lower()
+    return {
+        "dataset_file_name": get_env("dataset_file_name", "demofile.csv"),
+        "dataset_file_path": get_env("dataset_file_path", f"python_app/files/{get_env('dataset_file_name', 'demofile.csv')}"),
+        "random_seed": int(get_env("random_seed", "42")),
+        "default_threshold": float(get_env("default_threshold", "0.50")),
+        "train_test_size": float(get_env("train_test_size", "0.20")),
+        "tfidf_max_features": int(get_env("tfidf_max_features", "4000")),
+        "tfidf_ngram_max": int(get_env("tfidf_ngram_max", "2")),
+        "class_weight_mode": "balanced" if cw_raw == "balanced" else "none",
+        "logreg_c": float(get_env("logreg_c", "2.0")),
+        "svm_c": float(get_env("svm_c", "1.0")),
+        "nb_alpha": float(get_env("nb_alpha", "0.5")),
+        "rf_n_estimators": int(get_env("rf_n_estimators", "120")),
+        "rf_max_depth": int(get_env("rf_max_depth", "20")),
+    }
+
+
 def find_dataset_csv() -> Path:
-    """Locate the main dataset CSV using .env constants with smooth post-clone fallbacks."""
+    """Locate the main dataset CSV using live .env constants with smooth post-clone fallbacks."""
+    load_project_env(override=False)
+    ds_name = get_env("dataset_file_name", "demofile.csv")
+    ds_dir = resolve_project_path(get_env("dataset_file_dir", "python_app/files"))
+    ds_path = resolve_project_path(get_env("dataset_file_path", f"python_app/files/{ds_name}"))
+
     candidates = [
-        DATASET_FILE_PATH,
-        DATASET_FILE_DIR / DATASET_FILE_NAME,
-        APP_DIR / "files" / DATASET_FILE_NAME,
-        APP_DIR / "assets" / DATASET_FILE_NAME,
-        APP_DIR / DATASET_FILE_NAME,
-        REPO_ROOT / "public" / "assets" / "aistudio" / DATASET_FILE_NAME,
-        Path.cwd() / "files" / DATASET_FILE_NAME,
-        Path.cwd() / DATASET_FILE_NAME,
+        ds_path,
+        ds_dir / ds_name,
+        APP_DIR / "files" / ds_name,
+        APP_DIR / "assets" / ds_name,
+        APP_DIR / ds_name,
+        REPO_ROOT / "public" / "assets" / "aistudio" / ds_name,
+        Path.cwd() / "files" / ds_name,
+        Path.cwd() / ds_name,
     ]
     for path in candidates:
         if path.exists():
             return path
     raise FileNotFoundError(
-        f"Could not find '{DATASET_FILE_NAME}'. Expected at '{DATASET_FILE_PATH}' "
+        f"Could not find '{ds_name}'. Expected at '{ds_path}' "
         f"(configured via {ACTIVE_ENV_FILE or '.env'})."
     )
 

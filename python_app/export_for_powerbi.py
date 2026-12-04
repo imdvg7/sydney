@@ -1,8 +1,8 @@
 """
 Power BI CSV Exporter
 ---------------------
-Exports clean, flat, Power-BI-ready CSV tables into python_app/powerbi_exports/.
-Simply open Power BI Desktop -> Get Data -> Text/CSV and load these files!
+Exports clean, flat, Power-BI-ready CSV tables into `python_app/powerbi_exports/`.
+Includes all 4 trained models' metrics automatically.
 
 Run:
     python python_app/export_for_powerbi.py
@@ -11,7 +11,6 @@ Run:
 import json
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
 
 from config import (
@@ -22,6 +21,7 @@ from config import (
     find_dataset_csv,
 )
 from predict_utils import (
+    ALL_MODELS_METRICS_PATH,
     SIMPLE_METRICS_PATH,
     compute_mindfulness_index,
     get_polarity,
@@ -91,19 +91,18 @@ def export_all_powerbi_tables() -> dict[str, Path]:
     exported["pbi_dimension_summary.csv"] = p2
 
     # ------------------------------------------------------------------
-    # 3. Model Metrics Table (Uses Notebook 02 Benchmarks if available,
-    #    otherwise exports the Simple Baseline metrics)
+    # 3. Model Metrics Table (All 4 Local Models + Optional Notebook 02 Models)
     # ------------------------------------------------------------------
     metric_rows = []
-    nb_metrics_path = NOTEBOOK_ARTIFACTS_DIR / "metrics" / "metrics_summary.json"
-    if nb_metrics_path.exists():
-        nb_data = json.loads(nb_metrics_path.read_text(encoding="utf-8"))
-        for _, res in nb_data.get("models", {}).items():
-            for split_name in ["train", "val", "test"]:
+    if ALL_MODELS_METRICS_PATH.exists():
+        all_data = json.loads(ALL_MODELS_METRICS_PATH.read_text(encoding="utf-8"))
+        for _, res in all_data.get("models", {}).items():
+            for split_name in ["train", "test"]:
                 m = res[split_name]
                 metric_rows.append(
                     {
-                        "Model": res["model"],
+                        "Model": res["model_name"],
+                        "Family": res.get("family", "ML"),
                         "Split": split_name.capitalize(),
                         "Subset_Accuracy": m["subset_accuracy"],
                         "Label_Accuracy": m["label_accuracy"],
@@ -112,16 +111,18 @@ def export_all_powerbi_tables() -> dict[str, Path]:
                         "Macro_F1": m["macro_f1"],
                         "Micro_F1": m["micro_f1"],
                         "Hamming_Loss": m["hamming_loss"],
+                        "Train_Time_sec": res.get("train_time_sec", 0.0),
                         "Latency_ms": res.get("latency_ms_per_sentence", 0.0),
                     }
                 )
-    if SIMPLE_METRICS_PATH.exists():
+    elif SIMPLE_METRICS_PATH.exists():
         sm = json.loads(SIMPLE_METRICS_PATH.read_text(encoding="utf-8"))
         for split_name in ["train", "test"]:
             m = sm[split_name]
             metric_rows.append(
                 {
-                    "Model": "TF-IDF + LogisticReg",
+                    "Model": sm.get("model_name", "Logistic Regression"),
+                    "Family": "Linear Probabilistic",
                     "Split": split_name.capitalize(),
                     "Subset_Accuracy": m["subset_accuracy"],
                     "Label_Accuracy": m["label_accuracy"],
@@ -130,9 +131,33 @@ def export_all_powerbi_tables() -> dict[str, Path]:
                     "Macro_F1": m["macro_f1"],
                     "Micro_F1": m["micro_f1"],
                     "Hamming_Loss": m["hamming_loss"],
+                    "Train_Time_sec": 0.0,
                     "Latency_ms": 0.2,
                 }
             )
+
+    nb_metrics_path = NOTEBOOK_ARTIFACTS_DIR / "metrics" / "metrics_summary.json"
+    if nb_metrics_path.exists():
+        nb_data = json.loads(nb_metrics_path.read_text(encoding="utf-8"))
+        for _, res in nb_data.get("models", {}).items():
+            for split_name in ["train", "val", "test"]:
+                m = res[split_name]
+                metric_rows.append(
+                    {
+                        "Model": f"{res['model']} (Notebook)",
+                        "Family": "Transformer",
+                        "Split": split_name.capitalize(),
+                        "Subset_Accuracy": m["subset_accuracy"],
+                        "Label_Accuracy": m["label_accuracy"],
+                        "Macro_Precision": m["macro_precision"],
+                        "Macro_Recall": m["macro_recall"],
+                        "Macro_F1": m["macro_f1"],
+                        "Micro_F1": m["micro_f1"],
+                        "Hamming_Loss": m["hamming_loss"],
+                        "Train_Time_sec": 0.0,
+                        "Latency_ms": res.get("latency_ms_per_sentence", 0.0),
+                    }
+                )
 
     metrics_df = pd.DataFrame(metric_rows)
     p3 = EXPORT_DIR / "pbi_model_metrics.csv"

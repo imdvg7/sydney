@@ -2,13 +2,16 @@
 Prediction & Explainability Helpers for the Simple Streamlit App
 ----------------------------------------------------------------
 Supports:
-  1. Simple Baseline Model (TF-IDF + Logistic Regression from train_simple.py)
+  1. All 4 Local Models trained via `train_simple.py`:
+     - Logistic Regression
+     - Linear SVM (Calibrated)
+     - Complement Naive Bayes
+     - Random Forest
   2. Optional Transformer Checkpoints saved by Notebook 02 (BERT / RoBERTa / DeBERTa)
 """
 
 import json
 import re
-from pathlib import Path
 
 import joblib
 import numpy as np
@@ -20,7 +23,6 @@ except ImportError:
     _VADER = None
 
 from config import (
-    APP_DIR,
     DEFAULT_THRESHOLD,
     LABEL_COLS,
     NOTEBOOK_OUTPUT_ROOT,
@@ -29,7 +31,15 @@ from config import (
 
 SIMPLE_MODEL_PATH = SIMPLE_MODEL_DIR / "simple_model.pkl"
 SIMPLE_METRICS_PATH = SIMPLE_MODEL_DIR / "simple_metrics.json"
+ALL_MODELS_METRICS_PATH = SIMPLE_MODEL_DIR / "all_models_metrics.json"
 NOTEBOOK_ARTIFACTS_DIR = NOTEBOOK_OUTPUT_ROOT
+
+LOCAL_MODEL_ORDER = [
+    ("logistic_regression", "Logistic Regression"),
+    ("linear_svm", "Linear SVM (Calibrated)"),
+    ("naive_bayes", "Complement Naive Bayes"),
+    ("random_forest", "Random Forest"),
+]
 
 
 def get_polarity(sentence: str) -> tuple[str, float]:
@@ -53,50 +63,101 @@ def compute_mindfulness_index(probs: dict[str, float]) -> float:
     return round(100.0 * float(np.mean(vals)), 2)
 
 
-def load_simple_model():
-    """Load the TF-IDF + Logistic Regression model (auto-trains if missing)."""
-    if not SIMPLE_MODEL_PATH.exists():
-        from train_simple import main as train_now
-        train_now()
+def list_trained_local_models() -> list[tuple[str, str]]:
+    """Return [(model_key, display_name)] for all trained `.pkl` models on disk."""
+    found = []
+    for key, name in LOCAL_MODEL_ORDER:
+        if (SIMPLE_MODEL_DIR / f"model_{key}.pkl").exists():
+            found.append((key, name))
+    if not found and SIMPLE_MODEL_PATH.exists():
+        found.append(("logistic_regression", "Logistic Regression"))
+    return found
+
+
+def load_trained_model(model_key: str = "logistic_regression") -> dict:
+    """Load a specific trained local model bundle (auto-trains all 4 if none exist)."""
+    model_path = SIMPLE_MODEL_DIR / f"model_{model_key}.pkl"
+    if model_path.exists():
+        return joblib.load(model_path)
+    if model_key == "logistic_regression" and SIMPLE_MODEL_PATH.exists():
+        return joblib.load(SIMPLE_MODEL_PATH)
+
+    from train_simple import train_all_models
+    train_all_models()
+    if model_path.exists():
+        return joblib.load(model_path)
     return joblib.load(SIMPLE_MODEL_PATH)
 
 
-def predict_with_simple_model(sentence: str, bundle: dict, threshold: float = 0.50) -> dict:
-    """Predict 10 mindfulness probabilities and top influential words."""
+def load_simple_model() -> dict:
+    """Backward-compatible loader returning Logistic Regression (or first available model)."""
+    return load_trained_model("logistic_regression")
+
+
+def _extract_word_contributions(pipeline, sentence: str, top_idx: int) -> list[tuple[str, float]]:
+    """Compute top influential words for any of the 4 scikit-learn model families."""
+    tfidf = pipeline.named_steps["tfidf"]
+    ovr_clf = pipeline.named_steps["clf"]
+    est = ovr_clf.estimators_[top_idx]
+
+    vec = tfidf.transform([sentence])
+    feature_names = tfidf.get_feature_names_out()
+
+    weights = None
+    # 1) Logistic Regression
+    if hasattr(est, "coef_"):
+        weights = est.coef_[0]
+    # 2) CalibratedClassifierCV wrapping LinearSVC
+    elif hasattr(est, "calibrated_classifiers_") and est.calibrated_classifiers_:
+        coef_list = [
+            cc.estimator.coef_[0]
+            for cc in est.calibrated_classifiers_
+            if hasattr(cc, "estimator") and hasattr(cc.estimator, "coef_")
+        ]
+        if coef_list:
+            weights = np.mean(coef_list, axis=0)
+    # 3) Complement Naive Bayes (positive vs complement log-prob ratio)
+    elif hasattr(est, "feature_log_prob_"):
+        log_probs = est.feature_log_prob_
+        weights = log_probs[1] - log_probs[0] if log_probs.shape[0] > 1 else -log_probs[0]
+    # 4) Random Forest feature importances
+    elif hasattr(est, "feature_importances_"):
+        weights = est.feature_importances_
+
+    word_scores = []
+    for col_idx, val in zip(vec.indices, vec.data):
+        score = float(val * weights[col_idx]) if weights is not None else float(val)
+        word_scores.append((feature_names[col_idx], round(score, 4)))
+
+    word_scores.sort(key=lambda x: abs(x[1]), reverse=True)
+    return word_scores[:8]
+
+
+def predict_with_simple_model(sentence: str, bundle: dict, threshold: float = DEFAULT_THRESHOLD) -> dict:
+    """Predict 10 mindfulness probabilities and top influential words for any local model bundle."""
     pipeline = bundle["pipeline"]
-    labels = bundle["label_cols"]
+    labels = bundle.get("label_cols", LABEL_COLS)
+    model_name = bundle.get("display_name", "Logistic Regression")
 
     probs_arr = pipeline.predict_proba([sentence])[0]
     probs = {col: round(float(p), 4) for col, p in zip(labels, probs_arr)}
     active_labels = [col for col, p in probs.items() if p >= threshold]
 
-    # Simple word-level explainability: TF-IDF weight * LogisticRegression coefficient
-    tfidf = pipeline.named_steps["tfidf"]
-    ovr_clf = pipeline.named_steps["clf"]
     top_idx = int(np.argmax(probs_arr))
     top_label = labels[top_idx]
-
-    vec = tfidf.transform([sentence])
-    feature_names = tfidf.get_feature_names_out()
-    coefs = ovr_clf.estimators_[top_idx].coef_[0]
-
-    word_scores = []
-    for col_idx, val in zip(vec.indices, vec.data):
-        contribution = float(val * coefs[col_idx])
-        word_scores.append((feature_names[col_idx], round(contribution, 4)))
-    word_scores.sort(key=lambda x: abs(x[1]), reverse=True)
+    word_scores = _extract_word_contributions(pipeline, sentence, top_idx)
 
     polarity, vader_score = get_polarity(sentence)
     return {
         "sentence": sentence,
-        "model_used": "TF-IDF + Logistic Regression",
+        "model_used": model_name,
         "probabilities": probs,
         "active_labels": active_labels,
         "top_label": top_label,
         "mindfulness_index": compute_mindfulness_index(probs),
         "polarity": polarity,
         "vader_compound": vader_score,
-        "top_words": word_scores[:8],
+        "top_words": word_scores,
     }
 
 
@@ -164,7 +225,6 @@ def predict_with_notebook_transformer(sentence: str, run_key: str) -> dict:
     active_labels = [col for col, p in probs.items() if p >= thresholds.get(col, 0.50)]
     top_label = max(probs, key=probs.get)
 
-    # Lightweight keyword highlights from sentence tokens
     tokens = [w for w in re.findall(r"[A-Za-z]{4,}", sentence.lower())][:8]
     polarity, vader_score = get_polarity(sentence)
     return {
