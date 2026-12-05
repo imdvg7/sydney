@@ -1,35 +1,118 @@
 """
-Shared Configuration Loader for BOTH `python_app/` and `notebooks/`
--------------------------------------------------------------------
-Reads constants from the single root `.env` file (and automatically falls back
-to `.env.example` right after `git clone` so everything runs out of the box).
-
-Also ensures Hugging Face cache paths are always writable (preventing
-`Permission denied: '/mnt/...'` errors when system HF_HOME points to a
-read-only mount).
+Shared Configuration, New 10-Label Schema & Dataset Utilities for `python_app/`
+-------------------------------------------------------------------------------
+Reads constants from the single root `.env` file (falling back to `.env.example`
+automatically right after `git clone`), guarantees a writable Hugging Face cache
+directory, cleans UTF-8 mojibake in Bhagavad Gita verses, and defines the exact
+10-label foundational schema from `python_app/files/train.csv`.
 """
 
 import os
 import re
+import unicodedata
 from pathlib import Path
 
 APP_DIR = Path(__file__).resolve().parent
 REPO_ROOT = APP_DIR.parent
 
+# Exact 10 binary multi-label targets from the foundational training dataset (`train.csv`)
 LABEL_COLS = [
-    "Equanimity",
-    "Devotion",
+    "Wisdom",
     "Knowledge",
-    "Meditation",
-    "Action without attachment",
+    "Righteous action without attachment",
+    "Equanimity",
     "Self awareness",
-    "Satva",
-    "Righteous action",
+    "Meditation",
+    "Devotion",
+    "Liberation",
     "Divine consciousness",
-    "Purity",
+    "Negative",
 ]
 
+NEGATIVE_COL = "Negative"
+POSITIVE_MINDFULNESS_COLS = [c for c in LABEL_COLS if c != NEGATIVE_COL]
+
 _VAR_REF_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+# Mojibake & smart-punctuation normalization table (fixes 207+ verses in train.csv)
+_TEXT_REPLACEMENTS = {
+    "\u00e2\u20ac\u0153": '"',   # â€œ
+    "\u00e2\u20ac\u009d": '"',   # â€
+    "\u00e2\u20ac\u2122": "'",   # â€™
+    "\u00e2\u20ac\u02dc": "'",   # â€˜
+    "\u00e2\u20ac\u201d": " - ", # â€”
+    "\u00e2\u20ac\u201c": "-",   # â€“
+    "\u00e2\u20ac\u00a6": "...", # â€¦
+    "\u00e2\u20ac": '"',         # trailing truncated â€
+    "\u2018": "'",
+    "\u2019": "'",
+    "\u201c": '"',
+    "\u201d": '"',
+    "\u2013": "-",
+    "\u2014": " - ",
+    "\u00a0": " ",
+}
+
+
+def clean_verse_text(text: str) -> str:
+    """Clean UTF-8 mojibake, curly punctuation, and redundant whitespace while preserving case."""
+    if not isinstance(text, str):
+        return ""
+    cleaned = text
+    for bad, good in _TEXT_REPLACEMENTS.items():
+        if bad in cleaned:
+            cleaned = cleaned.replace(bad, good)
+    cleaned = unicodedata.normalize("NFKC", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
+def detect_text_column(columns: list[str]) -> str:
+    """Auto-detect the text column (`verse` preferred, with fallback to `Sentence` / `text`)."""
+    preferred = ["verse", "verses", "clean_text", "sentence", "sentences", "text"]
+    lower_map = {str(c).strip().lower(): c for c in columns}
+    for key in preferred:
+        if key in lower_map:
+            return lower_map[key]
+    raise KeyError(
+        f"Could not find a text column (expected 'verse' or 'Sentence'). Available columns: {list(columns)}"
+    )
+
+
+def load_training_dataframe(csv_path: Path | None = None):
+    """
+    Load, validate, clean, and deduplicate the foundational multi-label CSV dataset.
+    Returns `(df, text_col_name, resolved_path)` where `df[text_col_name]` is cleaned
+    and all 10 `LABEL_COLS` are verified binary integers (0 or 1).
+    """
+    import pandas as pd
+
+    path = csv_path or find_dataset_csv()
+    df = pd.read_csv(path, encoding="utf-8-sig")
+    df.columns = [str(c).strip() for c in df.columns]
+
+    text_col = detect_text_column(df.columns.tolist())
+    missing_labels = [c for c in LABEL_COLS if c not in df.columns]
+    if missing_labels:
+        raise ValueError(
+            f"Dataset '{path.name}' is missing expected label columns: {missing_labels}. "
+            f"Found columns: {df.columns.tolist()}"
+        )
+
+    df = df.copy()
+    df[text_col] = df[text_col].fillna("").astype(str).map(clean_verse_text)
+    df = df[df[text_col].str.len() > 0].copy()
+
+    for col in LABEL_COLS:
+        df[col] = pd.to_numeric(df[col], errors="raise").astype(int)
+        invalid = set(df[col].unique()) - {0, 1}
+        if invalid:
+            raise ValueError(f"Column '{col}' contains non-binary values: {invalid}")
+
+    # Remove exact duplicate verses so Train/Val/Test splits remain strictly leak-free
+    df["_dedup_key"] = df[text_col].str.lower()
+    df = df.drop_duplicates(subset=["_dedup_key"], keep="first").drop(columns=["_dedup_key"]).reset_index(drop=True)
+    return df, text_col, path
 
 
 def _parse_env_file(path: Path) -> dict[str, str]:
@@ -76,7 +159,7 @@ def get_writable_env_path() -> Path:
             env_path.write_text("\n".join(lines).lstrip() + "\n", encoding="utf-8")
         else:
             env_path.write_text(
-                'dataset_file_name="demofile.csv"\ndataset_file_path="python_app/files/demofile.csv"\n',
+                'dataset_file_name="train.csv"\ndataset_file_path="python_app/files/train.csv"\n',
                 encoding="utf-8",
             )
     return env_path
@@ -87,7 +170,7 @@ def load_project_env(override: bool = False) -> Path | None:
     Load shared project constants into os.environ.
     Search priority:
       1. Current working directory `.env` (optional local override)
-      2. Repo root `.env` (primary shared config for python_app + notebooks)
+      2. Repo root `.env` (primary shared config)
       3. Repo root `.env.example` (automatic fallback right after `git clone`)
     """
     candidates = [
@@ -195,7 +278,6 @@ def ensure_writable_hf_cache() -> Path:
     if existing_hf_home:
         candidates.append(Path(existing_hf_home))
 
-    # Safe local fallbacks (project-local folder first, then user home cache)
     candidates.append(APP_DIR / "hf_cache")
     candidates.append(Path.home() / ".cache" / "bhagavadgita_hf")
 
@@ -203,7 +285,6 @@ def ensure_writable_hf_cache() -> Path:
     hub_dir = chosen / "hub"
     hub_dir.mkdir(parents=True, exist_ok=True)
 
-    # Override ALL Hugging Face cache vars so no stale read-only system env var interferes
     os.environ["HF_HOME"] = str(chosen)
     os.environ["HUGGINGFACE_HUB_CACHE"] = str(hub_dir)
     os.environ["HF_HUB_CACHE"] = str(hub_dir)
@@ -217,7 +298,7 @@ HF_CACHE_DIR = ensure_writable_hf_cache()
 # ------------------------------------------------------------------
 # Shared Constants (loaded from .env / .env.example)
 # ------------------------------------------------------------------
-DATASET_FILE_NAME = get_env("dataset_file_name", "demofile.csv")
+DATASET_FILE_NAME = get_env("dataset_file_name", "train.csv")
 DATASET_FILE_DIR = resolve_project_path(get_env("dataset_file_dir", "python_app/files"))
 DATASET_FILE_PATH = resolve_project_path(
     get_env("dataset_file_path", f"python_app/files/{DATASET_FILE_NAME}")
@@ -247,28 +328,28 @@ def get_training_params() -> dict:
     """Read live classical baseline training parameters from `.env`."""
     load_project_env(override=True)
     cw_raw = get_env("class_weight_mode", "balanced").lower()
-    ds_name = get_env("dataset_file_name", "demofile.csv")
+    ds_name = get_env("dataset_file_name", "train.csv")
     return {
         "dataset_file_name": ds_name,
         "dataset_file_path": get_env("dataset_file_path", f"python_app/files/{ds_name}"),
         "random_seed": int(get_env("random_seed", "42")),
         "default_threshold": float(get_env("default_threshold", "0.50")),
         "train_test_size": float(get_env("train_test_size", "0.20")),
-        "tfidf_max_features": int(get_env("tfidf_max_features", "4000")),
+        "tfidf_max_features": int(get_env("tfidf_max_features", "5000")),
         "tfidf_ngram_max": int(get_env("tfidf_ngram_max", "2")),
         "class_weight_mode": "balanced" if cw_raw == "balanced" else "none",
         "logreg_c": float(get_env("logreg_c", "2.0")),
         "svm_c": float(get_env("svm_c", "1.0")),
         "nb_alpha": float(get_env("nb_alpha", "0.5")),
-        "rf_n_estimators": int(get_env("rf_n_estimators", "120")),
-        "rf_max_depth": int(get_env("rf_max_depth", "20")),
+        "rf_n_estimators": int(get_env("rf_n_estimators", "150")),
+        "rf_max_depth": int(get_env("rf_max_depth", "25")),
     }
 
 
 def get_transformer_params() -> dict:
     """Read live BERT / RoBERTa / DeBERTa / SBERT training parameters from `.env`."""
     load_project_env(override=True)
-    ds_name = get_env("dataset_file_name", "demofile.csv")
+    ds_name = get_env("dataset_file_name", "train.csv")
     dev_raw = get_env("transformer_device", "auto").lower()
     if dev_raw not in {"auto", "cpu", "cuda"}:
         dev_raw = "auto"
@@ -299,9 +380,9 @@ def get_transformer_params() -> dict:
 
 
 def find_dataset_csv() -> Path:
-    """Locate the main dataset CSV using live .env constants with smooth post-clone fallbacks."""
+    """Locate the foundational dataset CSV (`train.csv`) using live `.env` constants."""
     load_project_env(override=False)
-    ds_name = get_env("dataset_file_name", "demofile.csv")
+    ds_name = get_env("dataset_file_name", "train.csv")
     ds_dir = resolve_project_path(get_env("dataset_file_dir", "python_app/files"))
     ds_path = resolve_project_path(get_env("dataset_file_path", f"python_app/files/{ds_name}"))
 
@@ -309,7 +390,7 @@ def find_dataset_csv() -> Path:
         ds_path,
         ds_dir / ds_name,
         APP_DIR / "files" / ds_name,
-        APP_DIR / "assets" / ds_name,
+        APP_DIR / "files" / "train.csv",
         APP_DIR / ds_name,
         REPO_ROOT / "public" / "assets" / "aistudio" / ds_name,
         Path.cwd() / "files" / ds_name,

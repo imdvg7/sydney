@@ -1,15 +1,20 @@
 """
 Prediction & Explainability Helpers for the Simple Streamlit App
 ----------------------------------------------------------------
+Aligned to the 10-label foundational Bhagavad Gita schema (`LABEL_COLS`):
+  - 9 Positive Mindfulness Dimensions:
+      Wisdom, Knowledge, Righteous action without attachment, Equanimity,
+      Self awareness, Meditation, Devotion, Liberation, Divine consciousness
+  - 1 Negative / Shadow Dimension:
+      Negative
+
 Supports:
   1. All 4 Local BERT-Family Models trained via `train_transformers.py`:
-     - BERT (`bert`)
-     - RoBERTa (`roberta`)
-     - DeBERTa-v3 (`deberta`)
-     - SBERT (`sbert` + Canonical Cosine Anchor Bank)
+     - BERT (`bert`), RoBERTa (`roberta`), DeBERTa-v3 (`deberta`),
+       SBERT (`sbert` + Canonical Cosine Anchor Bank)
   2. All 4 Fast Classical Baseline Models trained via `train_simple.py`:
      - Logistic Regression, Linear SVM, Complement Naive Bayes, Random Forest
-  3. Optional Transformer Checkpoints saved by Notebook 02
+  3. Optional Notebook 02 Transformer Checkpoints (schema-verified)
 """
 
 import json
@@ -29,8 +34,11 @@ from config import (
     DEFAULT_THRESHOLD,
     LABEL_COLS,
     MINDFULNESS_ALPHA,
+    NEGATIVE_COL,
     NOTEBOOK_OUTPUT_ROOT,
+    POSITIVE_MINDFULNESS_COLS,
     SIMPLE_MODEL_DIR,
+    clean_verse_text,
     ensure_writable_hf_cache,
     get_transformer_models_dir,
     get_transformer_params,
@@ -56,6 +64,13 @@ LOCAL_MODEL_ORDER = [
 ]
 
 
+def schema_matches_current(label_cols) -> bool:
+    """Verify a saved checkpoint or metrics file matches the exact 10-label `LABEL_COLS` schema."""
+    if label_cols is None:
+        return False
+    return list(label_cols) == LABEL_COLS
+
+
 def get_polarity(sentence: str) -> tuple[str, float]:
     """Return (Positive/Neutral/Negative, compound score) using VADER."""
     if _VADER is None:
@@ -74,25 +89,41 @@ def compute_mindfulness_index(
     alpha: float = MINDFULNESS_ALPHA,
 ) -> float:
     """
-    Composite Mindfulness Index (0 to 100):
-      - If SBERT cosine anchor alignment `s_i` is available:
-          MI(x) = 100 * mean_i( alpha * p_i + (1 - alpha) * s_i )
-      - Otherwise:
-          MI(x) = 100 * mean_i( p_i )
+    Polarity-Aware Composite Mindfulness Index (0 to 100):
+      For each dimension c:
+        f_c = alpha * p_c + (1 - alpha) * s_c   (if SBERT anchor similarity s_c is available)
+        f_c = p_c                               (otherwise)
+
+      Positive Mindfulness Mean across the 9 positive dimensions:
+        M_pos = mean_{c in POSITIVE_MINDFULNESS_COLS}( f_c )
+
+      Negative Damping using the `Negative` label:
+        MI(x) = 100 * clip( M_pos * (1 - 0.5 * f_Negative), 0, 1 )
+
+    Separating `Negative` prevents selfish/angry/deluded verses from artificially
+    inflating the Mindfulness Index while preserving nuanced mixed verses.
     """
-    p_vals = np.array([probs[c] for c in LABEL_COLS], dtype=np.float32)
-    if sbert_sim is not None:
-        s_vals = np.array([sbert_sim[c] for c in LABEL_COLS], dtype=np.float32)
-        fused = alpha * p_vals + (1.0 - alpha) * s_vals
-        return round(float(100.0 * np.mean(fused)), 2)
-    return round(float(100.0 * np.mean(p_vals)), 2)
+    pos_cols = [c for c in POSITIVE_MINDFULNESS_COLS if c in probs]
+    if not pos_cols:
+        pos_cols = list(probs.keys())
+
+    def _fused(col: str) -> float:
+        p_val = float(probs.get(col, 0.0))
+        if sbert_sim is not None and col in sbert_sim:
+            return alpha * p_val + (1.0 - alpha) * float(sbert_sim[col])
+        return p_val
+
+    pos_mean = float(np.mean([_fused(c) for c in pos_cols])) if pos_cols else 0.0
+    neg_val = _fused(NEGATIVE_COL) if NEGATIVE_COL in probs else 0.0
+    damped = float(np.clip(pos_mean * (1.0 - 0.5 * neg_val), 0.0, 1.0))
+    return round(100.0 * damped, 2)
 
 
 # ------------------------------------------------------------------
 # 1. Local BERT-Family Transformer Models (python_app/saved_transformer_models/)
 # ------------------------------------------------------------------
 def list_trained_transformer_models() -> list[tuple[str, str]]:
-    """Return [(key, display_name)] for all trained BERT/RoBERTa/DeBERTa/SBERT models."""
+    """Return [(key, display_name)] for all schema-compatible trained BERT/RoBERTa/DeBERTa/SBERT models."""
     t_dir = get_transformer_models_dir()
     if not t_dir.exists():
         return []
@@ -100,9 +131,32 @@ def list_trained_transformer_models() -> list[tuple[str, str]]:
     for key, name in TRANSFORMER_MODEL_ORDER:
         sub = t_dir / key
         weight_file = sub / ("mlp_head.pt" if key == "sbert" else "model_state.pt")
-        if weight_file.exists() and (sub / "bundle_meta.json").exists():
-            found.append((key, name))
+        meta_file = sub / "bundle_meta.json"
+        if weight_file.exists() and meta_file.exists():
+            try:
+                meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                if schema_matches_current(meta.get("label_cols")):
+                    found.append((key, name))
+            except Exception:
+                continue
     return found
+
+
+def has_stale_transformer_models() -> bool:
+    """Return True if old-schema BERT checkpoints exist on disk that need retraining on `train.csv`."""
+    t_dir = get_transformer_models_dir()
+    if not t_dir.exists():
+        return False
+    for key, _ in TRANSFORMER_MODEL_ORDER:
+        meta_file = t_dir / key / "bundle_meta.json"
+        if meta_file.exists():
+            try:
+                meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                if not schema_matches_current(meta.get("label_cols")):
+                    return True
+            except Exception:
+                return True
+    return False
 
 
 def load_trained_transformer(model_key: str) -> dict:
@@ -125,6 +179,13 @@ def load_trained_transformer(model_key: str) -> dict:
     t_dir = get_transformer_models_dir()
     bundle_dir = t_dir / model_key
     meta = json.loads((bundle_dir / "bundle_meta.json").read_text(encoding="utf-8"))
+
+    if not schema_matches_current(meta.get("label_cols")):
+        raise ValueError(
+            f"Saved {model_key.upper()} checkpoint was trained on an older label schema "
+            f"({meta.get('label_cols')}). Please retrain on the new 10-label `train.csv` in Tab 2."
+        )
+
     device = resolve_torch_device(get_transformer_params().get("transformer_device", "auto"))
 
     if model_key == "sbert":
@@ -142,7 +203,13 @@ def load_trained_transformer(model_key: str) -> dict:
         mlp.to(device).eval()
 
         anchor_path = t_dir / "sbert_anchors.npz"
-        anchors = np.load(anchor_path, allow_pickle=True)["anchors"].astype(np.float32) if anchor_path.exists() else None
+        anchors = None
+        if anchor_path.exists():
+            npz = np.load(anchor_path, allow_pickle=True)
+            anchor_labels = npz["label_cols"].tolist() if "label_cols" in npz else None
+            if schema_matches_current(anchor_labels):
+                anchors = npz["anchors"].astype(np.float32)
+
         return {
             "kind": "sbert",
             "model_key": "sbert",
@@ -230,6 +297,7 @@ def predict_with_loaded_transformer(
     """Run inference + attention/semantic explainability on a loaded BERT/RoBERTa/DeBERTa/SBERT bundle."""
     import torch
 
+    cleaned_sentence = clean_verse_text(sentence)
     meta = loaded_bundle["meta"]
     labels = meta["label_cols"]
     device = loaded_bundle["device"]
@@ -244,18 +312,18 @@ def predict_with_loaded_transformer(
         mlp = loaded_bundle["mlp"]
         anchors = loaded_bundle.get("anchors")
 
-        emb = encoder.encode([sentence], normalize_embeddings=True, show_progress_bar=False)
+        emb = encoder.encode([cleaned_sentence], normalize_embeddings=True, show_progress_bar=False)
         with torch.no_grad():
             probs_arr = torch.sigmoid(mlp(torch.tensor(emb, dtype=torch.float32, device=device)))[0].cpu().numpy()
 
-        if anchors is not None:
+        if anchors is not None and len(anchors) == len(labels):
             sim_arr = np.clip((emb @ anchors.T)[0], 0.0, 1.0)
             sbert_sim_dict = {col: round(float(s), 4) for col, s in zip(labels, sim_arr)}
 
         # Word-level semantic cosine contribution against top predicted anchor
         top_idx = int(np.argmax(probs_arr))
-        cand_words = list(dict.fromkeys(w for w in re.findall(r"[A-Za-z]{3,}", sentence)))
-        if cand_words and anchors is not None:
+        cand_words = list(dict.fromkeys(w for w in re.findall(r"[A-Za-z]{3,}", cleaned_sentence)))
+        if cand_words and anchors is not None and top_idx < len(anchors):
             w_embs = encoder.encode(cand_words, normalize_embeddings=True, show_progress_bar=False)
             w_sims = np.clip(w_embs @ anchors[top_idx], 0.0, 1.0)
             top_words = sorted(
@@ -267,7 +335,7 @@ def predict_with_loaded_transformer(
         model = loaded_bundle["model"]
         tokenizer = loaded_bundle["tokenizer"]
         enc = tokenizer(
-            sentence,
+            cleaned_sentence,
             truncation=True,
             max_length=int(meta.get("max_length", 128)),
             return_tensors="pt",
@@ -286,18 +354,22 @@ def predict_with_loaded_transformer(
         active_labels = [col for col, p in probs.items() if p >= float(saved_thresholds.get(col, 0.50))]
 
     top_label = max(probs, key=probs.get)
-    polarity, vader_score = get_polarity(sentence)
+    polarity, vader_score = get_polarity(cleaned_sentence)
     mi_score = compute_mindfulness_index(probs, sbert_sim=sbert_sim_dict, alpha=alpha)
+    negative_score = round(float(probs.get(NEGATIVE_COL, 0.0)), 4)
 
     return {
-        "sentence": sentence,
+        "sentence": cleaned_sentence,
         "model_used": f"{meta['display_name']} ({meta['checkpoint']})",
         "probabilities": probs,
         "sbert_alignment": sbert_sim_dict,
         "active_labels": active_labels,
         "top_label": top_label,
         "mindfulness_index": mi_score,
-        "mi_mode": "Composite (Classifier + SBERT Anchors)" if sbert_sim_dict else "Classifier Probability Mean",
+        "negative_score": negative_score,
+        "mi_mode": "Polarity-Aware Composite (9 Positive + SBERT Anchors, Negative-Damped)"
+        if sbert_sim_dict
+        else "Polarity-Aware Probability Mean (9 Positive, Negative-Damped)",
         "polarity": polarity,
         "vader_compound": vader_score,
         "top_words": top_words,
@@ -308,24 +380,58 @@ def predict_with_loaded_transformer(
 # ------------------------------------------------------------------
 # 2. Fast Classical ML Baseline Models (python_app/saved_simple_model/)
 # ------------------------------------------------------------------
+def _classical_metrics_schema_ok() -> bool:
+    if not ALL_MODELS_METRICS_PATH.exists():
+        return False
+    try:
+        data = json.loads(ALL_MODELS_METRICS_PATH.read_text(encoding="utf-8"))
+        return schema_matches_current(data.get("label_cols"))
+    except Exception:
+        return False
+
+
 def list_trained_local_models() -> list[tuple[str, str]]:
-    """Return [(model_key, display_name)] for all trained classical `.pkl` models on disk."""
+    """Return [(model_key, display_name)] for schema-compatible trained classical `.pkl` models."""
+    if ALL_MODELS_METRICS_PATH.exists() and not _classical_metrics_schema_ok():
+        return []
+
     found = []
     for key, name in LOCAL_MODEL_ORDER:
-        if (SIMPLE_MODEL_DIR / f"model_{key}.pkl").exists():
-            found.append((key, name))
+        pkl_path = SIMPLE_MODEL_DIR / f"model_{key}.pkl"
+        if pkl_path.exists():
+            if _classical_metrics_schema_ok():
+                found.append((key, name))
+            else:
+                try:
+                    bundle = joblib.load(pkl_path)
+                    if schema_matches_current(bundle.get("label_cols")):
+                        found.append((key, name))
+                except Exception:
+                    continue
     if not found and SIMPLE_MODEL_PATH.exists():
-        found.append(("logistic_regression", "Logistic Regression"))
+        try:
+            bundle = joblib.load(SIMPLE_MODEL_PATH)
+            if schema_matches_current(bundle.get("label_cols")):
+                found.append(("logistic_regression", "Logistic Regression"))
+        except Exception:
+            pass
     return found
 
 
 def load_trained_model(model_key: str = "logistic_regression") -> dict:
-    """Load a specific trained classical baseline bundle (auto-trains if missing)."""
+    """
+    Load a specific trained classical baseline bundle.
+    Automatically retrains on the new 10-label `train.csv` if missing or stale.
+    """
     model_path = SIMPLE_MODEL_DIR / f"model_{model_key}.pkl"
     if model_path.exists():
-        return joblib.load(model_path)
+        bundle = joblib.load(model_path)
+        if schema_matches_current(bundle.get("label_cols")):
+            return bundle
     if model_key == "logistic_regression" and SIMPLE_MODEL_PATH.exists():
-        return joblib.load(SIMPLE_MODEL_PATH)
+        bundle = joblib.load(SIMPLE_MODEL_PATH)
+        if schema_matches_current(bundle.get("label_cols")):
+            return bundle
 
     from train_simple import train_all_models
 
@@ -374,28 +480,30 @@ def _extract_word_contributions(pipeline, sentence: str, top_idx: int) -> list[t
 
 
 def predict_with_simple_model(sentence: str, bundle: dict, threshold: float = DEFAULT_THRESHOLD) -> dict:
+    cleaned_sentence = clean_verse_text(sentence)
     pipeline = bundle["pipeline"]
     labels = bundle.get("label_cols", LABEL_COLS)
     model_name = bundle.get("display_name", "Logistic Regression")
 
-    probs_arr = pipeline.predict_proba([sentence])[0]
+    probs_arr = pipeline.predict_proba([cleaned_sentence])[0]
     probs = {col: round(float(p), 4) for col, p in zip(labels, probs_arr)}
     active_labels = [col for col, p in probs.items() if p >= threshold]
 
     top_idx = int(np.argmax(probs_arr))
     top_label = labels[top_idx]
-    word_scores = _extract_word_contributions(pipeline, sentence, top_idx)
+    word_scores = _extract_word_contributions(pipeline, cleaned_sentence, top_idx)
 
-    polarity, vader_score = get_polarity(sentence)
+    polarity, vader_score = get_polarity(cleaned_sentence)
     return {
-        "sentence": sentence,
+        "sentence": cleaned_sentence,
         "model_used": model_name,
         "probabilities": probs,
         "sbert_alignment": None,
         "active_labels": active_labels,
         "top_label": top_label,
         "mindfulness_index": compute_mindfulness_index(probs),
-        "mi_mode": "Classifier Probability Mean",
+        "negative_score": round(float(probs.get(NEGATIVE_COL, 0.0)), 4),
+        "mi_mode": "Polarity-Aware Probability Mean (9 Positive, Negative-Damped)",
         "polarity": polarity,
         "vader_compound": vader_score,
         "top_words": word_scores,
@@ -404,7 +512,7 @@ def predict_with_simple_model(sentence: str, bundle: dict, threshold: float = DE
 
 
 # ------------------------------------------------------------------
-# 3. Optional Notebook 02 Transformer Checkpoints
+# 3. Optional Notebook 02 Transformer Checkpoints (Schema-Verified)
 # ------------------------------------------------------------------
 def list_available_notebook_models() -> list[str]:
     models_dir = NOTEBOOK_ARTIFACTS_DIR / "saved_models"
@@ -412,8 +520,14 @@ def list_available_notebook_models() -> list[str]:
         return []
     found = []
     for key in ["deberta", "roberta", "bert"]:
-        if (models_dir / key / "model_state.pt").exists() and (models_dir / key / "bundle_meta.json").exists():
-            found.append(key)
+        meta_path = models_dir / key / "bundle_meta.json"
+        if (models_dir / key / "model_state.pt").exists() and meta_path.exists():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                if schema_matches_current(meta.get("label_cols")):
+                    found.append(key)
+            except Exception:
+                continue
     return found
 
 
@@ -423,6 +537,11 @@ def predict_with_notebook_transformer(sentence: str, run_key: str) -> dict:
 
     bundle_dir = NOTEBOOK_ARTIFACTS_DIR / "saved_models" / run_key
     meta = json.loads((bundle_dir / "bundle_meta.json").read_text(encoding="utf-8"))
+    if not schema_matches_current(meta.get("label_cols")):
+        raise ValueError(
+            f"Notebook checkpoint `{run_key}` uses an outdated label schema. Retrain on `train.csv`."
+        )
+
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     tokenizer = load_safe_tokenizer(bundle_dir)
@@ -460,9 +579,11 @@ def predict_batch_sentences(
 ) -> tuple[list[dict], str]:
     """
     Score a list of sentences/verses in clean batches using any loaded model
-    ('transformer' or 'classical'). Returns (structured_rows, model_display_name).
+    ('transformer' or 'classical'). Automatically cleans UTF-8 mojibake.
+    Returns (structured_rows, model_display_name).
     """
-    clean_sents = [str(s).strip() for s in sentences]
+    clean_sents = [clean_verse_text(str(s)) for s in sentences]
+    clean_sents = [s for s in clean_sents if len(s) > 0]
     n_total = len(clean_sents)
     if n_total == 0:
         return [], "Unknown"
@@ -490,10 +611,10 @@ def predict_batch_sentences(
                 probs_matrix = torch.sigmoid(
                     mlp(torch.tensor(embs, dtype=torch.float32, device=device))
                 ).cpu().numpy()
-            if anchors is not None:
+            if anchors is not None and len(anchors) == len(labels):
                 sbert_sims_matrix = np.clip(embs @ anchors.T, 0.0, 1.0)
             if progress_callback:
-                progress_callback(0.85, "Computing Mindfulness Index & Polarity...")
+                progress_callback(0.85, "Computing Polarity-Aware Mindfulness Index...")
         else:
             model = bundle["model"]
             tokenizer = bundle["tokenizer"]
@@ -535,12 +656,14 @@ def predict_batch_sentences(
         top_label = max(probs, key=probs.get)
         polarity, vader = get_polarity(text)
         mi_score = compute_mindfulness_index(probs, sbert_sim=s_sim, alpha=alpha)
+        neg_score = round(float(probs.get(NEGATIVE_COL, 0.0)), 4)
 
         row_dict = {
             "Row": idx + 1,
             "Verse": text,
             "Model": model_name,
             "Mindfulness_Index": mi_score,
+            "Negative_Score": neg_score,
             "Polarity": polarity,
             "VADER_Score": vader,
             "Top_Dimension": top_label,

@@ -1,12 +1,13 @@
 """
-4 BERT-Family Multi-Label Trainer (BERT, RoBERTa, DeBERTa, SBERT)
------------------------------------------------------------------
+4 BERT-Family Multi-Label Trainer (BERT, RoBERTa, DeBERTa-v3, SBERT)
+--------------------------------------------------------------------
 Reads all training hyperparameters directly from the shared root `.env` file
-via `config.py`, optimized for an NVIDIA RTX 2050 (4 GB VRAM) with automatic
-CPU fallback:
+via `config.py`, trains on the foundational 10-label Bhagavad Gita dataset
+(`python_app/files/train.csv`), and runs cleanly on either GPU (e.g. RTX 2050
+4 GB VRAM with fp16 + gradient checkpointing) or CPU:
   1. BERT    (`bert-base-uncased`)                      : [CLS] -> Linear(768, 10)
   2. RoBERTa (`roberta-base`)                           : <s> -> Dropout(0.2) -> Linear(768, 10)
-  3. DeBERTa (`microsoft/deberta-v3-small` / `base`)    : Mean Pooling -> Linear(H, 10)
+  3. DeBERTa (`microsoft/deberta-v3-small` / `base`)    : Masked Mean Pooling -> Linear(H, 10)
   4. SBERT   (`sentence-transformers/all-MiniLM-L6-v2`) : 384-d Embeddings -> MLP Head + Cosine Anchor Bank
 
 Run from CLI:
@@ -26,7 +27,6 @@ from pathlib import Path
 from typing import Callable
 
 import numpy as np
-import pandas as pd
 from sklearn.metrics import (
     accuracy_score,
     f1_score,
@@ -39,9 +39,10 @@ from sklearn.model_selection import train_test_split
 
 from config import (
     LABEL_COLS,
-    find_dataset_csv,
+    ensure_writable_hf_cache,
     get_transformer_models_dir,
     get_transformer_params,
+    load_training_dataframe,
 )
 
 TRANSFORMER_CATALOG = {
@@ -79,17 +80,48 @@ TRANSFORMER_CATALOG = {
     },
 }
 
+# Canonical Bhagavad Gita semantic descriptions for all 10 new labels (blended 50/50 with train centroids)
 CANONICAL_ANCHOR_TEXTS = {
-    "Equanimity": "Remaining calm, steady, balanced, and unshaken in both triumph and misfortune, praise and criticism.",
-    "Devotion": "Heartfelt surrender, humble prayer, reverence, faith, and selfless love offered to the Divine.",
-    "Knowledge": "Philosophical discernment, spiritual wisdom, clear insight separating eternal truth from fleeting illusion.",
-    "Meditation": "Silent inward concentration, steady breath awareness, motionless contemplation, and deep meditative absorption.",
-    "Action without attachment": "Performing duty wholeheartedly with selfless dedication and zero craving for personal reward or credit.",
-    "Self awareness": "Honest introspection, observing one's own ego, anger, pride, and emotional reactions as an objective witness.",
-    "Satva": "Luminous mental clarity, peaceful harmony, wholesome simple living, and serene lightness free from agitation.",
-    "Righteous action": "Upholding moral duty, dharma, fairness, ethical courage, honesty, and justice regardless of personal cost.",
-    "Divine consciousness": "Experiencing boundless cosmic unity, sacred presence, and the timeless universal spirit dwelling in all beings.",
-    "Purity": "Spotless conscience, transparent sincerity, clean motives, and a heart free from deceit, greed, or malice.",
+    "Wisdom": (
+        "Illumined spiritual wisdom, sagacity, clear discernment of eternal truth over fleeting appearances, "
+        "steadfast understanding of the sage who sees rightly."
+    ),
+    "Knowledge": (
+        "Sacred knowledge of Sankhya, dharma, the three gunas, the field and the knower of the field, "
+        "scriptural instruction, and intellectual understanding of cosmic principles."
+    ),
+    "Righteous action without attachment": (
+        "Performing one's prescribed duty and karma yoga wholeheartedly without craving rewards or fruits "
+        "of action, acting selflessly for the welfare of the world."
+    ),
+    "Equanimity": (
+        "Perfect evenness and steadiness of mind, remaining alike in pleasure and pain, victory and defeat, "
+        "profit and loss, praise and blame, unshaken by dualities."
+    ),
+    "Self awareness": (
+        "Mastery over the senses and restless mind, honest inner self-control, observing ego, desires, "
+        "and mental fluctuations as a detached inner witness."
+    ),
+    "Meditation": (
+        "Practicing dhyana yoga, sitting still with steady breath and single-pointed concentration, "
+        "withdrawing the senses inward into deep absorption and samadhi."
+    ),
+    "Devotion": (
+        "Wholehearted bhakti, loving surrender, faith, refuge, prayer, and offering all actions and thoughts "
+        "to the Lord with singleness of purpose."
+    ),
+    "Liberation": (
+        "Moksha and freedom from the bonds of karma, breaking the cycle of rebirth and mortality, "
+        "attaining supreme peace and eternal release beyond suffering."
+    ),
+    "Divine consciousness": (
+        "Realizing the supreme Self, Brahman, and the eternal Lord dwelling within all beings, "
+        "perceiving cosmic unity and the divine presence everywhere."
+    ),
+    "Negative": (
+        "Selfish desire, greed, anger, delusion, fear, grief, ignorance, attachment to pleasure and power, "
+        "sin, dishonor, arrogance, and spiritual downfall."
+    ),
 }
 
 
@@ -119,6 +151,44 @@ def check_transformer_dependencies() -> tuple[bool, list[str], dict]:
 
 def get_transformer_metrics_path() -> Path:
     return get_transformer_models_dir() / "transformer_models_metrics.json"
+
+
+def _stratified_multilabel_split(
+    X: np.ndarray,
+    y: np.ndarray,
+    test_size: float,
+    random_state: int,
+):
+    """
+    Stratified multi-label split keeping rare labels (Equanimity 6.7%, Meditation 7.8%,
+    Self awareness 8.1%) and neutral Total=0 verses evenly balanced across Train/Val/Test.
+    """
+    try:
+        from iterstrat.ml_stratifiers import MultilabelStratifiedShuffleSplit
+
+        splitter = MultilabelStratifiedShuffleSplit(
+            n_splits=1, test_size=test_size, random_state=random_state
+        )
+        tr_idx, te_idx = next(splitter.split(X, y))
+        return X[tr_idx], X[te_idx], y[tr_idx], y[te_idx]
+    except Exception:
+        pass
+
+    col_counts = y.sum(axis=0)
+    rarity_order = np.argsort(col_counts)
+    strat_key = np.full(len(y), -1, dtype=int)
+    for row_i in range(len(y)):
+        for col_j in rarity_order:
+            if y[row_i, col_j] == 1:
+                strat_key[row_i] = int(col_j)
+                break
+
+    _, counts = np.unique(strat_key, return_counts=True)
+    if np.all(counts >= 2):
+        return train_test_split(
+            X, y, test_size=test_size, random_state=random_state, stratify=strat_key
+        )
+    return train_test_split(X, y, test_size=test_size, random_state=random_state)
 
 
 def _autocast_ctx(device_type: str, enabled: bool):
@@ -307,10 +377,11 @@ def compute_multilabel_metrics(
 def tune_per_class_thresholds(
     y_true: np.ndarray,
     y_prob: np.ndarray,
-    low: float = 0.30,
-    high: float = 0.70,
+    low: float = 0.25,
+    high: float = 0.75,
     step: float = 0.02,
 ) -> np.ndarray:
+    """Grid-search per-class decision thresholds on the Validation split to maximize each label's F1."""
     grid = np.round(np.arange(low, high + 1e-9, step), 3)
     best_thresholds = np.full(y_true.shape[1], 0.50, dtype=np.float32)
     for c in range(y_true.shape[1]):
@@ -355,7 +426,7 @@ def _train_single_encoder(
     lr = float(params["transformer_lr"])
     grad_ckpt = bool(params["transformer_grad_ckpt"])
 
-    # DeBERTa-v3 often converges slightly better with a mildly higher LR when user keeps default 2e-5
+    # DeBERTa-v3 often converges faster with 3e-5 when user keeps the default 2e-5
     if model_key == "deberta" and abs(lr - 2e-5) < 1e-9:
         lr = 3e-5
 
@@ -590,7 +661,7 @@ def _train_sbert_model(
 
     clear_vram()
     if step_cb:
-        step_cb(f"SBERT: Encoding sentences with {checkpoint}...")
+        step_cb(f"SBERT: Encoding verses with {checkpoint}...")
 
     t_start = time.perf_counter()
     sbert_cache = str(ensure_writable_hf_cache() / "sentence_transformers")
@@ -683,7 +754,7 @@ def _train_sbert_model(
     else:
         thresholds = np.full(len(LABEL_COLS), float(params["default_threshold"]), dtype=np.float32)
 
-    # Build & persist 10 Canonical SBERT Cosine Anchor Centroids for Mindfulness Index
+    # Build & persist 10 Canonical SBERT Cosine Anchor Centroids for Polarity-Aware Mindfulness Index
     anchor_vectors = []
     for idx, dim in enumerate(LABEL_COLS):
         desc_vec = encoder.encode([CANONICAL_ANCHOR_TEXTS[dim]], normalize_embeddings=True, show_progress_bar=False)[0]
@@ -758,8 +829,8 @@ def train_all_transformers(
     progress_callback: Callable[[float, str], None] | None = None,
 ) -> dict:
     """
-    Train and evaluate selected BERT-family models (BERT, RoBERTa, DeBERTa, SBERT)
-    using live parameters from `.env`.
+    Train and evaluate selected BERT-family models (BERT, RoBERTa, DeBERTa-v3, SBERT)
+    using live parameters from `.env` on the 10-label Bhagavad Gita dataset.
     """
     ok, missing, dev_info = check_transformer_dependencies()
     if not ok:
@@ -788,36 +859,35 @@ def train_all_transformers(
     out_dir.mkdir(parents=True, exist_ok=True)
     metrics_path = out_dir / "transformer_models_metrics.json"
 
-    csv_path = find_dataset_csv()
-    print(f"Loading dataset: {csv_path} | Device: {device} (fp16={use_fp16})")
+    df, text_col, csv_path = load_training_dataframe()
+    print(f"Loading dataset: {csv_path} (column='{text_col}', {len(df)} unique verses) | Device: {device} (fp16={use_fp16})")
 
-    df = pd.read_csv(csv_path, encoding="utf-8-sig")
-    df["Sentence"] = df["Sentence"].astype(str).str.strip()
-    df = df[df["Sentence"].str.len() > 0].drop_duplicates(subset=["Sentence"]).reset_index(drop=True)
-
-    # Pandas 3.0 safe numpy extraction
-    X = df["Sentence"].to_numpy(dtype=object)
+    # Pandas 3.0 safe NumPy extraction
+    X = df[text_col].to_numpy(dtype=object)
     y = df[LABEL_COLS].to_numpy(dtype=int)
 
-    # Clean Train / Val / Test split (Test split strictly held out)
+    # Stratified Train / Val / Test split (Test split strictly held out)
     test_size = float(params["train_test_size"])
-    X_dev, X_test, y_dev, y_test = train_test_split(X, y, test_size=test_size, random_state=seed)
-    X_train, X_val, y_train, y_val = train_test_split(X_dev, y_dev, test_size=0.15, random_state=seed)
+    X_dev, X_test, y_dev, y_test = _stratified_multilabel_split(X, y, test_size=test_size, random_state=seed)
+    X_train, X_val, y_train, y_val = _stratified_multilabel_split(X_dev, y_dev, test_size=0.15, random_state=seed)
 
     X_train_list = X_train.tolist()
     X_val_list = X_val.tolist()
     X_test_list = X_test.tolist()
 
-    # Positive class weights w_c = (N - N_c) / N_c (clamped for stability)
+    # Positive class weights w_c = (N - N_c) / N_c (clamped to [1.0, 12.0] for rare labels like Equanimity)
     n_tr = len(y_train)
     pos_counts = y_train.sum(axis=0).clip(min=1)
-    weights_arr = np.clip((n_tr - pos_counts) / pos_counts, 1.0, 10.0)
+    weights_arr = np.clip((n_tr - pos_counts) / pos_counts, 1.0, 12.0)
     pos_weights = torch.tensor(weights_arr, dtype=torch.float32)
 
+    # Preserve previously trained models ONLY if they match the current 10-label schema
     existing_models = {}
     if metrics_path.exists():
         try:
-            existing_models = json.loads(metrics_path.read_text(encoding="utf-8")).get("models", {})
+            prev_payload = json.loads(metrics_path.read_text(encoding="utf-8"))
+            if prev_payload.get("label_cols") == LABEL_COLS:
+                existing_models = prev_payload.get("models", {})
         except Exception:
             existing_models = {}
 
@@ -857,6 +927,7 @@ def train_all_transformers(
         "device": device_label,
         "fp16_used": use_fp16,
         "dataset_path": str(csv_path),
+        "dataset_text_col": text_col,
         "total_clean_rows": int(len(df)),
         "train_size": int(len(X_train_list)),
         "val_size": int(len(X_val_list)),

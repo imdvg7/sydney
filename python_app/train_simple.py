@@ -1,10 +1,10 @@
 """
-Multi-Model Trainer (4 Fast Models — Reads Parameters Directly from `.env`)
----------------------------------------------------------------------------
+Multi-Model Trainer (4 Fast Classical Baselines — Reads Parameters Directly from `.env`)
+----------------------------------------------------------------------------------------
 Trains and compares 4 distinct, easy-to-explain multi-label models on the
-10-label Bhagavad Gita Mindfulness dataset (~5-10 seconds total on CPU):
+10-label Bhagavad Gita Mindfulness dataset (`python_app/files/train.csv`, ~5-10s on CPU):
   1. Logistic Regression       (Linear probabilistic classifier)
-  2. Linear SVM (Calibrated)   (Max-margin hyperplane + probability calibration)
+  2. Linear SVM (Calibrated)   (Max-margin hyperplane + Platt probability calibration)
   3. Complement Naive Bayes    (Fast generative text model for imbalanced classes)
   4. Random Forest             (Non-linear decision tree ensemble)
 
@@ -22,7 +22,6 @@ from typing import Callable
 
 import joblib
 import numpy as np
-import pandas as pd
 from sklearn.calibration import CalibratedClassifierCV
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.feature_extraction.text import TfidfVectorizer
@@ -37,8 +36,8 @@ from sklearn.svm import LinearSVC
 from config import (
     LABEL_COLS,
     SIMPLE_MODEL_DIR,
-    find_dataset_csv,
     get_training_params,
+    load_training_dataframe,
 )
 
 OUTPUT_DIR = SIMPLE_MODEL_DIR
@@ -70,6 +69,47 @@ MODEL_CATALOG = {
 }
 
 
+def stratified_multilabel_split(
+    X: np.ndarray,
+    y: np.ndarray,
+    test_size: float,
+    random_state: int,
+):
+    """
+    Split multi-label (X, y) while keeping rare dimensions (e.g., Equanimity 6.7%,
+    Meditation 7.8%) and neutral Total=0 verses evenly represented across splits.
+    Uses iterative stratification if `iterative-stratification` is installed, else
+    stratifies by each row's rarest active label.
+    """
+    try:
+        from iterstrat.ml_stratifiers import MultilabelStratifiedShuffleSplit
+
+        splitter = MultilabelStratifiedShuffleSplit(
+            n_splits=1, test_size=test_size, random_state=random_state
+        )
+        tr_idx, te_idx = next(splitter.split(X, y))
+        return X[tr_idx], X[te_idx], y[tr_idx], y[te_idx]
+    except Exception:
+        pass
+
+    # Fallback: assign each row to its rarest active label (or -1 if neutral Total=0)
+    col_counts = y.sum(axis=0)
+    rarity_order = np.argsort(col_counts)  # rarest label first
+    strat_key = np.full(len(y), -1, dtype=int)
+    for row_i in range(len(y)):
+        for col_j in rarity_order:
+            if y[row_i, col_j] == 1:
+                strat_key[row_i] = int(col_j)
+                break
+
+    _, counts = np.unique(strat_key, return_counts=True)
+    if np.all(counts >= 2):
+        return train_test_split(
+            X, y, test_size=test_size, random_state=random_state, stratify=strat_key
+        )
+    return train_test_split(X, y, test_size=test_size, random_state=random_state)
+
+
 def build_model_pipeline(model_key: str, params: dict) -> Pipeline:
     """Construct a clean 2-step TF-IDF + multi-label classifier using `.env` parameters."""
     cw = "balanced" if params["class_weight_mode"] == "balanced" else None
@@ -78,6 +118,8 @@ def build_model_pipeline(model_key: str, params: dict) -> Pipeline:
         ngram_range=(1, int(params["tfidf_ngram_max"])),
         max_features=int(params["tfidf_max_features"]),
         stop_words="english",
+        sublinear_tf=True,
+        min_df=2,
     )
 
     if model_key == "logistic_regression":
@@ -140,24 +182,20 @@ def train_all_models(
     progress_callback: Callable[[int, int, str], None] | None = None,
 ) -> dict:
     """
-    Train and evaluate all selected models using live `.env` parameters.
+    Train and evaluate all selected classical models using live `.env` parameters.
     Saves each model `.pkl` and writes `all_models_metrics.json` (+ `simple_metrics.json`).
     """
     params = get_training_params()
     keys_to_train = selected_keys or list(MODEL_CATALOG.keys())
 
-    csv_path = find_dataset_csv()
-    print(f"Loading dataset: {csv_path}")
+    df, text_col, csv_path = load_training_dataframe()
+    print(f"Loading dataset: {csv_path} (column='{text_col}', {len(df)} clean unique verses)")
 
-    df = pd.read_csv(csv_path, encoding="utf-8-sig")
-    df["Sentence"] = df["Sentence"].astype(str).str.strip()
-    df = df.drop_duplicates(subset=["Sentence"]).reset_index(drop=True)
-
-    # Convert explicitly to NumPy arrays (avoids pandas 3.0 ArrowStringArray error in train_test_split)
-    X = df["Sentence"].to_numpy(dtype=object)
+    # Explicit NumPy arrays prevent pandas 3.0 ArrowStringArray errors in scikit-learn
+    X = df[text_col].to_numpy(dtype=object)
     y = df[LABEL_COLS].to_numpy(dtype=int)
 
-    X_train, X_test, y_train, y_test = train_test_split(
+    X_train, X_test, y_train, y_test = stratified_multilabel_split(
         X,
         y,
         test_size=float(params["train_test_size"]),
@@ -166,11 +204,13 @@ def train_all_models(
 
     threshold = float(params["default_threshold"])
 
-    # Preserve previously trained models if training only a subset
+    # Preserve previously trained models ONLY if they match the current 10-label schema
     existing_models = {}
     if ALL_MODELS_METRICS_PATH.exists():
         try:
-            existing_models = json.loads(ALL_MODELS_METRICS_PATH.read_text(encoding="utf-8")).get("models", {})
+            prev_payload = json.loads(ALL_MODELS_METRICS_PATH.read_text(encoding="utf-8"))
+            if prev_payload.get("label_cols") == LABEL_COLS:
+                existing_models = prev_payload.get("models", {})
         except Exception:
             existing_models = {}
 
@@ -204,6 +244,7 @@ def train_all_models(
             "family": meta["family"],
             "pipeline": pipeline,
             "label_cols": LABEL_COLS,
+            "text_col": text_col,
             "params": params,
         }
         joblib.dump(bundle, OUTPUT_DIR / f"model_{key}.pkl")
@@ -233,22 +274,24 @@ def train_all_models(
     if progress_callback:
         progress_callback(total, total, "Training complete!")
 
+    ordered_models = {k: results_models[k] for k in MODEL_CATALOG if k in results_models}
     summary_payload = {
         "trained_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "dataset_path": str(csv_path),
+        "dataset_text_col": text_col,
         "total_clean_rows": int(len(df)),
         "train_size": int(len(X_train)),
         "test_size": int(len(X_test)),
         "label_cols": LABEL_COLS,
         "env_params": params,
-        "models": results_models,
+        "models": ordered_models,
     }
 
     ALL_MODELS_METRICS_PATH.write_text(json.dumps(summary_payload, indent=2), encoding="utf-8")
 
     # Keep legacy simple_metrics.json synced with Logistic Regression (or first model)
-    primary_key = "logistic_regression" if "logistic_regression" in results_models else next(iter(results_models))
-    primary_res = results_models[primary_key]
+    primary_key = "logistic_regression" if "logistic_regression" in ordered_models else next(iter(ordered_models))
+    primary_res = ordered_models[primary_key]
     legacy_metrics = {
         "model_name": primary_res["model_name"],
         "train_size": summary_payload["train_size"],
@@ -259,7 +302,7 @@ def train_all_models(
     }
     (OUTPUT_DIR / "simple_metrics.json").write_text(json.dumps(legacy_metrics, indent=2), encoding="utf-8")
 
-    print(f"\nSaved {len(results_models)} models & metrics to: {OUTPUT_DIR}")
+    print(f"\nSaved {len(ordered_models)} models & metrics to: {OUTPUT_DIR}")
     return summary_payload
 
 
