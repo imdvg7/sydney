@@ -23,6 +23,7 @@ from config import (
     ACTIVE_ENV_FILE,
     HF_CACHE_DIR,
     LABEL_COLS,
+    NEGATIVE_COL,
     ensure_writable_hf_cache,
     find_dataset_csv,
     get_training_params,
@@ -33,6 +34,7 @@ from config import (
 from export_for_powerbi import EXPORT_DIR, export_all_powerbi_tables
 from predict_utils import (
     ALL_MODELS_METRICS_PATH,
+    has_stale_transformer_models,
     list_available_notebook_models,
     list_trained_local_models,
     list_trained_transformer_models,
@@ -42,6 +44,7 @@ from predict_utils import (
     predict_with_loaded_transformer,
     predict_with_notebook_transformer,
     predict_with_simple_model,
+    schema_matches_current,
 )
 from train_simple import MODEL_CATALOG as CLASSICAL_CATALOG, train_all_models
 from train_transformers import (
@@ -52,7 +55,7 @@ from train_transformers import (
 )
 
 # ------------------------------------------------------------------
-# Page Config & Sample Sentences
+# Page Config & Sample Verses (Aligned to the 10-Label `train.csv` Schema)
 # ------------------------------------------------------------------
 st.set_page_config(
     page_title="Bhagavad Gita Mindfulness Analyzer",
@@ -61,11 +64,13 @@ st.set_page_config(
 
 SAMPLE_SENTENCES = {
     "Custom input...": "",
-    "Gita 2.47 (Karma Yoga)": "You have the right to perform your prescribed duty, but you are not entitled to the fruits of action.",
-    "Equanimity & Devotion": "Even when the sudden market crash wiped out years of savings, he remained steady as a lamp in a windless room, trusting that life unfolds with a deeper wisdom.",
-    "Meditation & Self Awareness": "As she focused steadily on her breath, she caught the subtle flicker of pride rising in her chest and let it pass without judgment.",
-    "Righteous Action & Purity": "He refused the lucrative bribe without hesitation, choosing to uphold his moral duty while keeping his conscience spotless.",
-    "Knowledge & Divine Consciousness": "Through patient self-inquiry, she pierced the illusion of the separate ego and awakened to the timeless unity underlying all existence.",
+    "Righteous Action Without Attachment (Gita 2.47)": "You have the right to work, but never to the fruit of work. You should never engage in action for the sake of reward, nor should you long for inaction.",
+    "Equanimity & Karma Yoga (Gita 2.48)": "Perform work in this world, Arjuna, as a man established within himself without selfish attachments, and alike in success and defeat. For yoga is perfect evenness of mind.",
+    "Wisdom & Divine Consciousness (Gita 2.46)": "Just as a reservoir is of little use when the whole countryside is flooded, scriptures are of little use to the illumined man or woman, who sees the Lord everywhere.",
+    "Knowledge & Liberation (Gita 2.39)": "You have heard the intellectual explanation of Sankhya, Arjuna; now listen to the principles of yoga. By practicing these you can break through the bonds of karma.",
+    "Meditation & Self Awareness": "Sitting still with steady breath and quiet mind, withdraw the senses from restless desires and observe the ego with calm inner self-control.",
+    "Devotion & Wisdom": "Those who follow this path, resolving deep within themselves to seek me alone, attain singleness of purpose.",
+    "Negative (Selfish Desire & Attachment)": "Their hearts are full of selfish desires, Arjuna. Their idea of heaven is their own enjoyment, and the aim of all their activities is pleasure and power.",
 }
 
 
@@ -87,14 +92,17 @@ def plot_horizontal_bars(probs: dict[str, float], threshold: float):
     items = sorted(probs.items(), key=lambda x: x[1])
     labels = [k for k, _ in items]
     values = [v for _, v in items]
-    colors = ["#2b5c8f" if v >= threshold else "#cbd5e1" for v in values]
+    colors = [
+        ("#c2413a" if lbl == NEGATIVE_COL else "#2b5c8f") if val >= threshold else "#cbd5e1"
+        for lbl, val in items
+    ]
 
-    fig, ax = plt.subplots(figsize=(6.5, 4.3))
+    fig, ax = plt.subplots(figsize=(6.8, 4.4))
     ax.barh(labels, values, color=colors)
     ax.axvline(threshold, color="#c2413a", linestyle="--", linewidth=1.2, label=f"Threshold ({threshold:.2f})")
-    ax.set_xlim(0, 1.08)
+    ax.set_xlim(0, 1.10)
     ax.set_xlabel("Predicted Probability")
-    ax.set_title("10 Mindfulness Dimension Scores", fontweight="bold")
+    ax.set_title("10 Bhagavad Gita Label Scores (Blue = Positive, Red = Negative)", fontweight="bold")
     for idx, v in enumerate(values):
         ax.text(v + 0.02, idx, f"{v:.2f}", va="center", fontsize=8.5)
     ax.legend(loc="lower right", fontsize=8.5)
@@ -426,6 +434,7 @@ st.caption("Multi-label NLP studio for training & comparing BERT, RoBERTa, DeBER
 trained_transformers = list_trained_transformer_models()
 trained_classical = list_trained_local_models()
 notebook_models = list_available_notebook_models()
+stale_bert_detected = has_stale_transformer_models()
 
 model_registry: dict[str, tuple[str, str]] = {}
 for key, name in trained_transformers:
@@ -451,17 +460,20 @@ with st.sidebar:
         disabled=not use_custom_threshold,
     )
     st.divider()
+    if stale_bert_detected and not trained_transformers:
+        st.warning("Older-schema BERT checkpoints detected. Retrain in **2. Train Models** on the new 10-label `train.csv`.")
     if deps_ok:
         hw_text = f"GPU: {dev_info['gpu_name']} ({dev_info['vram_gb']} GB)" if dev_info["cuda_available"] else "CPU Mode (CUDA not detected)"
         st.caption(f"PyTorch: `{hw_text}`")
     else:
         st.caption(f"Install BERT deps: `{' '.join(missing_pkgs)}`")
     st.caption(f"Dataset (.env): `{tr_params['dataset_file_name']}`")
+    st.caption("Schema: `9 Positive Dimensions + Negative`")
     if ACTIVE_ENV_FILE is not None:
         st.caption(f"Config loaded: `{ACTIVE_ENV_FILE.name}`")
     st.markdown(
         "**Workflow:**\n"
-        "1. **Analyze Sentence** with BERT / RoBERTa / DeBERTa / SBERT.\n"
+        "1. **Analyze Sentence** (single verse or CSV `verse` upload).\n"
         "2. **Train Models** with `.env` hyperparameters.\n"
         "3. **Models** to compare all 4 BERT models.\n"
         "4. **Power BI Export** for CSV dashboards."
@@ -518,6 +530,7 @@ with tab1:
                     "Sentence": result["sentence"],
                     "Model": result["model_used"],
                     "Mindfulness_Index": result["mindfulness_index"],
+                    "Negative_Score": result.get("negative_score", result["probabilities"].get(NEGATIVE_COL, 0.0)),
                     "Polarity": result["polarity"],
                     "Top_Dimension": result["top_label"],
                     "Predicted_Labels": ", ".join(result["active_labels"]) or "None",
@@ -525,16 +538,27 @@ with tab1:
                 }
                 st.session_state["history"].append(log_row)
 
+                neg_score = result.get("negative_score", result["probabilities"].get(NEGATIVE_COL, 0.0))
                 c1, c2, c3, c4 = st.columns(4)
                 c1.metric("Mindfulness Index", f"{result['mindfulness_index']:.1f} / 100")
                 c2.metric("Top Dimension", result["top_label"])
-                c3.metric("Sentiment Polarity", f"{result['polarity']} ({result['vader_compound']:+.2f})")
-                c4.metric("Active Values", str(len(result["active_labels"])))
+                c3.metric("Negative Score", f"{neg_score * 100:.1f}%")
+                c4.metric("Sentiment Polarity", f"{result['polarity']} ({result['vader_compound']:+.2f})")
 
-                if result["active_labels"]:
-                    st.success(f"**Detected Mindfulness Values ({result['model_used']}):** " + "  |  ".join(result["active_labels"]))
+                pos_active = [lbl for lbl in result["active_labels"] if lbl != NEGATIVE_COL]
+                neg_active = NEGATIVE_COL in result["active_labels"]
+                if pos_active and neg_active:
+                    st.warning(
+                        f"**Mixed Verse ({result['model_used']}):** Positive -> "
+                        + "  |  ".join(pos_active)
+                        + "   •   Flagged -> **Negative**"
+                    )
+                elif neg_active:
+                    st.error(f"**Negative / Shadow Theme Detected ({result['model_used']}):** Negative ({neg_score:.2f})")
+                elif pos_active:
+                    st.success(f"**Detected Mindfulness Values ({result['model_used']}):** " + "  |  ".join(pos_active))
                 else:
-                    st.info("No dimension exceeded the threshold. Try lowering the threshold in the sidebar.")
+                    st.info("Neutral narrative verse (no label exceeded threshold). Try lowering the threshold in the sidebar.")
 
                 col_left, col_right = st.columns([1.2, 1.0])
                 with col_left:
@@ -565,6 +589,7 @@ with tab1:
                         comp_rows.append({
                             "Model": t_name,
                             "Mindfulness Index": res["mindfulness_index"],
+                            "Negative Score": res.get("negative_score", 0.0),
                             "Top Dimension": res["top_label"],
                             "Top Prob": res["probabilities"][res["top_label"]],
                             "Active Labels": ", ".join(res["active_labels"]) or "None",
@@ -577,7 +602,7 @@ with tab1:
             st.subheader("Analyzed Sentences History (Current Session)")
             hist_df = pd.DataFrame(st.session_state["history"])
             st.dataframe(
-                hist_df[["Sentence", "Model", "Mindfulness_Index", "Polarity", "Top_Dimension", "Predicted_Labels"]],
+                hist_df[["Sentence", "Model", "Mindfulness_Index", "Negative_Score", "Polarity", "Top_Dimension", "Predicted_Labels"]],
                 use_container_width=True,
                 hide_index=True,
             )
@@ -647,9 +672,10 @@ with tab1:
                                     used_name = r_v["model_used"]
                                     rows_out.append({
                                         "Row": idx_v,
-                                        "Verse": v_txt,
+                                        "Verse": r_v["sentence"],
                                         "Model": used_name,
                                         "Mindfulness_Index": r_v["mindfulness_index"],
+                                        "Negative_Score": r_v.get("negative_score", 0.0),
                                         "Polarity": r_v["polarity"],
                                         "VADER_Score": r_v["vader_compound"],
                                         "Top_Dimension": r_v["top_label"],
@@ -700,8 +726,11 @@ with tab1:
             # Structured Output Table + 1-Click CSV Download
             st.markdown("#### Structured Results Table")
             summary_cols = [
-                "Row", "Verse", "Mindfulness_Index", "Polarity", "VADER_Score",
-                "Top_Dimension", "Active_Values", "Predicted_Labels",
+                c for c in [
+                    "Row", "Verse", "Mindfulness_Index", "Negative_Score", "Polarity",
+                    "VADER_Score", "Top_Dimension", "Active_Values", "Predicted_Labels",
+                ]
+                if c in out_df.columns
             ]
             st.dataframe(out_df[summary_cols], use_container_width=True, hide_index=True)
 
@@ -950,18 +979,30 @@ with tab3:
             )
         else:
             tr_data = json.loads(tr_metrics_path.read_text(encoding="utf-8"))
-            render_model_comparison_section(
-                tr_data,
-                suite_title="4 BERT-Family Models",
-                show_learning_curves=True,
-            )
+            if not schema_matches_current(tr_data.get("label_cols")):
+                st.warning(
+                    "Saved BERT metrics on disk were trained on an older label schema. "
+                    "Please retrain on the new 10-label `train.csv` in **2. Train Models** to view updated scores."
+                )
+            else:
+                render_model_comparison_section(
+                    tr_data,
+                    suite_title="4 BERT-Family Models",
+                    show_learning_curves=True,
+                )
     else:
         cl_data = json.loads(ALL_MODELS_METRICS_PATH.read_text(encoding="utf-8"))
-        render_model_comparison_section(
-            cl_data,
-            suite_title="4 Classical ML Baselines",
-            show_learning_curves=False,
-        )
+        if not schema_matches_current(cl_data.get("label_cols")):
+            st.warning(
+                "Saved classical baseline metrics on disk belong to an older label schema. "
+                "Click **Train All 4 Fast Classical Baselines** in **2. Train Models** to refresh them on `train.csv`."
+            )
+        else:
+            render_model_comparison_section(
+                cl_data,
+                suite_title="4 Classical ML Baselines",
+                show_learning_curves=False,
+            )
 
 # ==================================================================
 # TAB 4: POWER BI EXPORT & IMPORT GUIDE
@@ -970,7 +1011,7 @@ with tab4:
     st.subheader("Export Clean CSV Tables for Power BI")
     st.write(
         "Click below to generate flat, Power-BI-ready CSV files inside `python_app/powerbi_exports/`. "
-        "All trained BERT-family models (**BERT, RoBERTa, DeBERTa-v3, SBERT**) are automatically included in `pbi_model_metrics.csv`."
+        "All schema-verified BERT-family models (**BERT, RoBERTa, DeBERTa-v3, SBERT**) are automatically included in `pbi_model_metrics.csv`."
     )
 
     if st.button("Generate Power BI CSV Files", type="primary"):
@@ -998,9 +1039,9 @@ with tab4:
         """
 | Power BI Visual | CSV File to Load | Recommended Fields |
 |---|---|---|
-| **KPI Cards** (Avg Mindfulness Index, Total Sentences) | `pbi_dataset_predictions.csv` | `Average of Mindfulness_Index`, `Count of Sentence_ID` |
-| **Mindfulness Dimension Bar Chart** | `pbi_dimension_summary.csv` | Axis: `Dimension` · Values: `True_Positive_Sentences` or `Avg_Predicted_Probability` |
-| **Polarity Donut / Stacked Bar** | `pbi_dataset_predictions.csv` | Legend: `Polarity` · Values: `Count of Sentence_ID` |
+| **KPI Cards** (Avg Mindfulness Index, Avg Negative Score, Total Verses) | `pbi_dataset_predictions.csv` | `Average of Mindfulness_Index`, `Average of Negative_Score`, `Count of Verse_ID` |
+| **10-Label Dimension Bar Chart** (Positive vs. Negative) | `pbi_dimension_summary.csv` | Axis: `Dimension` · Legend: `Category` · Values: `True_Positive_Verses` or `Avg_Predicted_Probability` |
+| **Polarity Donut / Stacked Bar** | `pbi_dataset_predictions.csv` | Legend: `Polarity` · Values: `Count of Verse_ID` |
 | **4-BERT Model Benchmark Clustered Bar (Train vs Test)** | `pbi_model_metrics.csv` | Axis: `Model` · Legend: `Split` · Filter `Suite = BERT-Family Transformer` · Values: `Macro_F1`, `Label_Accuracy`, `Subset_Accuracy` |
 | **3-Author Gita Chapter Trends (Line Chart)** | `pbi_gita_3authors.csv` *(after Notebook 03)* | Axis: `chapter` · Legend: `author` · Values: `Average of mindfulness_index` |
 """
