@@ -12,6 +12,7 @@ Run:
     streamlit run python_app/app.py
 """
 
+import inspect
 import json
 
 import matplotlib.pyplot as plt
@@ -50,9 +51,23 @@ from train_simple import MODEL_CATALOG as CLASSICAL_CATALOG, train_all_models
 from train_transformers import (
     TRANSFORMER_CATALOG,
     check_transformer_dependencies,
+    get_training_checkpoint_status,
     get_transformer_metrics_path,
     train_all_transformers,
 )
+
+_DF_SUPPORTS_WIDTH_STR = "width" in inspect.signature(st.dataframe).parameters
+
+
+def _render_df(df: pd.DataFrame, hide_index: bool = True):
+    """Render DataFrame cleanly using Streamlit's modern `width='stretch'` API (no deprecation warnings)."""
+    if _DF_SUPPORTS_WIDTH_STR:
+        try:
+            st.dataframe(df, width="stretch", hide_index=hide_index)
+            return
+        except TypeError:
+            pass
+    st.dataframe(df, use_container_width=True, hide_index=hide_index)
 
 # ------------------------------------------------------------------
 # Page Config & Sample Verses (Aligned to the 10-Label `train.csv` Schema)
@@ -131,6 +146,60 @@ def plot_radar_chart(probs: dict[str, float], sbert_sim: dict[str, float] | None
     ax.tick_params(axis="x", pad=10)
     ax.set_ylim(0, 1.0)
     ax.set_title("Mindfulness Profile Radar", fontweight="bold", pad=18)
+    plt.tight_layout()
+    return fig
+
+
+def plot_predicted_label_counts(df_results: pd.DataFrame, title_prefix: str = "Predicted Label Counts"):
+    """
+    Horizontal bar chart displaying exact integer counts of how many verses/sentences
+    were predicted for each of the 10 labels (e.g. `7 / 50 (14.0%)`), sorted by frequency.
+    """
+    total_n = len(df_results)
+    counts = {lbl: 0 for lbl in LABEL_COLS}
+    neutral_n = 0
+
+    if "Predicted_Labels" in df_results.columns:
+        for raw_val in df_results["Predicted_Labels"].fillna(""):
+            text_val = str(raw_val).strip()
+            if not text_val or text_val.lower() == "none":
+                neutral_n += 1
+                continue
+            row_labels = [x.strip() for x in text_val.split(",") if x.strip()]
+            matched_any = False
+            for lbl in row_labels:
+                if lbl in counts:
+                    counts[lbl] += 1
+                    matched_any = True
+            if not matched_any:
+                neutral_n += 1
+
+    items = sorted(counts.items(), key=lambda x: x[1])
+    labels = [k for k, _ in items]
+    values = [v for _, v in items]
+    colors = [
+        ("#c2413a" if lbl == NEGATIVE_COL else "#2b5c8f") if cnt > 0 else "#cbd5e1"
+        for lbl, cnt in items
+    ]
+
+    max_cnt = max(values) if values else 0
+    x_limit = max(max_cnt * 1.28, 3.0)
+
+    fig, ax = plt.subplots(figsize=(7.6, 4.5))
+    ax.barh(labels, values, color=colors)
+    ax.set_xlim(0, x_limit)
+    ax.set_xlabel(f"Number of Verses Predicted (Out of {total_n})")
+    ax.set_title(
+        f"{title_prefix} (Out of {total_n} Verses  |  Neutral / No Label: {neutral_n})",
+        fontweight="bold",
+        fontsize=10.5,
+    )
+    ax.grid(axis="x", linestyle="--", alpha=0.3)
+
+    for idx, cnt in enumerate(values):
+        pct = (100.0 * cnt / total_n) if total_n > 0 else 0.0
+        ax.text(cnt + x_limit * 0.015, idx, f"{cnt} / {total_n} ({pct:.1f}%)", va="center", fontsize=8.5)
+
     plt.tight_layout()
     return fig
 
@@ -351,7 +420,7 @@ def render_model_comparison_section(all_data: dict, suite_title: str, show_learn
                 "Train Time (s)": res.get("train_time_sec", 0.0),
                 "Latency (ms/sent)": res.get("latency_ms_per_sentence", 0.0),
             })
-    st.dataframe(pd.DataFrame(table_rows), use_container_width=True, hide_index=True)
+    _render_df(pd.DataFrame(table_rows), hide_index=True)
 
     # Charts Row: Grouped Benchmark + Train vs Test Overfitting Check
     chart_left, chart_right = st.columns([1.35, 1.0])
@@ -572,7 +641,7 @@ with tab1:
                         result["top_words"],
                         columns=["Word / Phrase", result.get("explain_metric", "Score")],
                     )
-                    st.dataframe(words_df, use_container_width=True, hide_index=True)
+                    _render_df(words_df, hide_index=True)
 
         # Side-by-side live comparison across all trained BERT models on the current sentence
         if len(trained_transformers) >= 2 and sentence.strip():
@@ -595,17 +664,17 @@ with tab1:
                             "Active Labels": ", ".join(res["active_labels"]) or "None",
                         })
                     prog.empty()
-                    st.dataframe(pd.DataFrame(comp_rows), use_container_width=True, hide_index=True)
+                    _render_df(pd.DataFrame(comp_rows), hide_index=True)
 
         if st.session_state["history"]:
             st.divider()
             st.subheader("Analyzed Sentences History (Current Session)")
             hist_df = pd.DataFrame(st.session_state["history"])
-            st.dataframe(
+            _render_df(
                 hist_df[["Sentence", "Model", "Mindfulness_Index", "Negative_Score", "Polarity", "Top_Dimension", "Predicted_Labels"]],
-                use_container_width=True,
                 hide_index=True,
             )
+            st.pyplot(plot_predicted_label_counts(hist_df, title_prefix="Session Predicted Label Counts"))
             st.download_button(
                 "Download Session History as CSV (for Power BI)",
                 data=hist_df.to_csv(index=False).encode("utf-8"),
@@ -650,7 +719,7 @@ with tab1:
                 col_info.info(f"Found **{len(valid_verses)}** non-empty verses in column **`{text_col}`**.")
 
                 with st.expander("Preview Uploaded CSV (First 5 Rows)"):
-                    st.dataframe(in_df.head(5), use_container_width=True, hide_index=True)
+                    _render_df(in_df.head(5), hide_index=True)
 
                 if st.button("Analyze CSV Verses", type="primary", key="run_batch_csv_btn"):
                     if not valid_verses:
@@ -738,7 +807,7 @@ with tab1:
                 ]
                 if c in out_df.columns
             ]
-            st.dataframe(out_df[summary_cols], use_container_width=True, hide_index=True)
+            _render_df(out_df[summary_cols], hide_index=True)
 
             dl_col1, dl_col2 = st.columns([1.4, 2.0])
             dl_col1.download_button(
@@ -750,18 +819,24 @@ with tab1:
                 key="download_batch_csv_btn",
             )
             with st.expander("View Full Table Including All 10 Dimension Probabilities"):
-                st.dataframe(out_df, use_container_width=True, hide_index=True)
+                _render_df(out_df, hide_index=True)
 
             # Aggregate Charts across all uploaded verses
             st.markdown("#### Aggregate Mindfulness Visualizations")
             avg_probs = {col: round(float(out_df[f"Prob_{col}"].mean()), 4) for col in LABEL_COLS if f"Prob_{col}" in out_df.columns}
-            ch_l, ch_r = st.columns([1.2, 1.0])
-            with ch_l:
-                st.pyplot(plot_horizontal_bars(avg_probs, batch_thr))
-            with ch_r:
-                st.pyplot(plot_radar_chart(avg_probs))
 
-            st.pyplot(plot_batch_distribution_and_polarity(out_df))
+            # Real Predicted Label Counts chart (e.g. out of N verses: Wisdom = 7, Negative = 6, ...)
+            cnt_l, cnt_r = st.columns([1.25, 1.0])
+            with cnt_l:
+                st.pyplot(plot_predicted_label_counts(out_df, title_prefix="Real Predicted Label Counts"))
+            with cnt_r:
+                st.pyplot(plot_horizontal_bars(avg_probs, batch_thr))
+
+            rad_l, rad_r = st.columns([1.0, 1.4])
+            with rad_l:
+                st.pyplot(plot_radar_chart(avg_probs))
+            with rad_r:
+                st.pyplot(plot_batch_distribution_and_polarity(out_df))
 
             # Individual Verse Drill-Down Inspector
             st.markdown("#### Inspect Individual Verse from Uploaded CSV")
@@ -814,6 +889,23 @@ with tab2:
             st.info(f"Active Dataset (`.env`): `{resolved_csv}`")
         except FileNotFoundError as exc:
             st.error(str(exc))
+
+    # Show Saved Model & Mid-Training Resume Checkpoint Status
+    ckpt_status = get_training_checkpoint_status()
+    status_rows = [
+        {
+            "Model": TRANSFORMER_CATALOG[k]["display_name"],
+            "Status": (
+                "Paused — Ready to Resume"
+                if ckpt_status[k]["state"] == "in_progress"
+                else ("Saved on Disk" if ckpt_status[k]["state"] == "completed" else "Not Trained")
+            ),
+            "Details": ckpt_status[k]["detail"],
+        }
+        for k in ["bert", "roberta", "deberta", "sbert"]
+    ]
+    with st.expander("Saved Model & Resume Checkpoint Cache Status", expanded=any(v["state"] == "in_progress" for v in ckpt_status.values())):
+        _render_df(pd.DataFrame(status_rows), hide_index=True)
 
     with st.form("train_bert_env_form"):
         st.markdown("#### 1. Dataset, Cache & Compute Device (`.env`)")
@@ -880,6 +972,10 @@ with tab2:
             default=all_t_keys,
             format_func=lambda k: f"{TRANSFORMER_CATALOG[k]['display_name']} — {TRANSFORMER_CATALOG[k]['family']}",
         )
+        in_resume = st.checkbox(
+            "Resume from saved checkpoint if available (picks up interrupted epochs/batches & skips already-trained models on the same dataset)",
+            value=True,
+        )
 
         b1, b2 = st.columns([1, 1.6])
         save_env_clicked = b1.form_submit_button("Save Parameters to .env")
@@ -924,7 +1020,11 @@ with tab2:
                     progress_bar.progress(max(0.0, min(1.0, frac)), text=msg)
 
                 try:
-                    summary = train_all_transformers(selected_keys=selected_t_keys, progress_callback=_on_tr_progress)
+                    summary = train_all_transformers(
+                        selected_keys=selected_t_keys,
+                        progress_callback=_on_tr_progress,
+                        resume_from_checkpoint=in_resume,
+                    )
                     get_cached_transformer.clear()
                     st.success(
                         f"Finished training {len(selected_t_keys)} BERT-family model(s) on {summary['train_size']} train / "
@@ -941,8 +1041,9 @@ with tab2:
                             "Latency (ms/sent)": summary["models"][k]["latency_ms_per_sentence"],
                         }
                         for k in selected_t_keys
+                        if k in summary.get("models", {})
                     ]
-                    st.dataframe(pd.DataFrame(quick_rows), use_container_width=True, hide_index=True)
+                    _render_df(pd.DataFrame(quick_rows), hide_index=True)
                 except Exception as exc:
                     st.error(f"Transformer training failed: {exc}")
 
@@ -1030,7 +1131,7 @@ with tab4:
         for csv_file in existing_csvs:
             df_prev = pd.read_csv(csv_file)
             with st.expander(f"{csv_file.name} ({len(df_prev)} rows × {len(df_prev.columns)} cols)"):
-                st.dataframe(df_prev.head(10), use_container_width=True, hide_index=True)
+                _render_df(df_prev.head(10), hide_index=True)
                 st.download_button(
                     f"Download {csv_file.name}",
                     data=csv_file.read_bytes(),

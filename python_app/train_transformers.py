@@ -2,9 +2,10 @@
 4 BERT-Family Multi-Label Trainer (BERT, RoBERTa, DeBERTa-v3, SBERT)
 --------------------------------------------------------------------
 Reads all training hyperparameters directly from the shared root `.env` file
-via `config.py`, trains on the foundational 10-label Bhagavad Gita dataset
-(`python_app/files/train.csv`), and runs cleanly on either GPU (e.g. RTX 2050
-4 GB VRAM with fp16 + gradient checkpointing) or CPU:
+via `config.py`, trains on the foundational 10-label Bhagavad Gita dataset,
+supports GPU (e.g. RTX 2050 4 GB VRAM with fp16 + activation checkpointing)
+or CPU, and includes **atomic mid-epoch / epoch-level resume checkpointing**
+plus immediate per-model persistence:
   1. BERT    (`bert-base-uncased`)                      : [CLS] -> Linear(768, 10)
   2. RoBERTa (`roberta-base`)                           : <s> -> Dropout(0.2) -> Linear(768, 10)
   3. DeBERTa (`microsoft/deberta-v3-small` / `base`)    : Masked Mean Pooling -> Linear(H, 10)
@@ -17,9 +18,11 @@ Or trigger directly from the Streamlit "2. Train Models" tab.
 
 import contextlib
 import gc
+import hashlib
 import importlib.util
 import inspect
 import json
+import os
 import random
 import time
 from datetime import datetime
@@ -80,7 +83,7 @@ TRANSFORMER_CATALOG = {
     },
 }
 
-# Canonical Bhagavad Gita semantic descriptions for all 10 new labels (blended 50/50 with train centroids)
+# Canonical Bhagavad Gita semantic descriptions for all 10 labels (blended 50/50 with train centroids)
 CANONICAL_ANCHOR_TEXTS = {
     "Wisdom": (
         "Illumined spiritual wisdom, sagacity, clear discernment of eternal truth over fleeting appearances, "
@@ -153,6 +156,101 @@ def get_transformer_metrics_path() -> Path:
     return get_transformer_models_dir() / "transformer_models_metrics.json"
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Write text atomically so an interruption mid-write never corrupts JSON metadata."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _atomic_torch_save(obj, path: Path) -> None:
+    """Save PyTorch checkpoint atomically so a mid-save interruption never corrupts weights."""
+    import torch
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    torch.save(obj, tmp)
+    os.replace(tmp, path)
+
+
+def _compute_run_signature(
+    model_key: str,
+    checkpoint: str,
+    csv_path: Path,
+    total_rows: int,
+    params: dict,
+) -> str:
+    """Deterministic signature ensuring resume checkpoints only apply to the exact same dataset & setup."""
+    payload = {
+        "model_key": model_key,
+        "checkpoint": checkpoint,
+        "dataset_name": csv_path.name,
+        "total_rows": int(total_rows),
+        "label_cols": LABEL_COLS,
+        "seed": int(params["random_seed"]),
+        "test_size": float(params["train_test_size"]),
+        "max_length": int(params["transformer_max_length"]),
+        "batch_size": int(params["transformer_batch_size"]),
+        "grad_accum": int(params["transformer_grad_accum"]),
+        "lr": float(params["transformer_lr"]),
+    }
+    raw = json.dumps(payload, sort_keys=True).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def get_training_checkpoint_status() -> dict[str, dict]:
+    """
+    Inspect `saved_transformer_models/` and return live status for each of the 4 BERT-family models:
+      - state: 'completed' | 'in_progress' | 'not_started'
+      - detail: human-readable progress string (e.g. 'Paused at Epoch 2/4 (step 200/503)')
+    """
+    out_dir = get_transformer_models_dir()
+    status: dict[str, dict] = {}
+    for key in ["bert", "roberta", "deberta", "sbert"]:
+        save_dir = out_dir / key
+        resume_meta_path = save_dir / "resume_meta.json"
+        bundle_meta_path = save_dir / "bundle_meta.json"
+        weight_path = save_dir / ("mlp_head.pt" if key == "sbert" else "model_state.pt")
+
+        if resume_meta_path.exists() and (save_dir / "resume_checkpoint.pt").exists():
+            try:
+                rm = json.loads(resume_meta_path.read_text(encoding="utf-8"))
+                if rm.get("label_cols") == LABEL_COLS:
+                    ep = int(rm.get("current_epoch", 1))
+                    tot_ep = int(rm.get("total_epochs", 1))
+                    step = int(rm.get("in_epoch_step", 0))
+                    tot_steps = int(rm.get("steps_per_epoch", 0))
+                    ds_name = rm.get("dataset_name", "dataset")
+                    if step > 0 and tot_steps > 0:
+                        detail = f"Paused in Epoch {ep}/{tot_ep} (batch {step}/{tot_steps}) on {ds_name} — will resume!"
+                    else:
+                        comp = int(rm.get("completed_epochs", 0))
+                        detail = f"Completed {comp}/{tot_ep} epochs on {ds_name} — will resume from Epoch {comp + 1}!"
+                    status[key] = {"state": "in_progress", "detail": detail, "meta": rm}
+                    continue
+            except Exception:
+                pass
+
+        if bundle_meta_path.exists() and weight_path.exists():
+            try:
+                bm = json.loads(bundle_meta_path.read_text(encoding="utf-8"))
+                if bm.get("label_cols") == LABEL_COLS:
+                    ds_name = bm.get("dataset_name", "dataset")
+                    eps = bm.get("epochs_trained", "?")
+                    status[key] = {
+                        "state": "completed",
+                        "detail": f"Trained & saved ({eps} epochs on {ds_name})",
+                        "meta": bm,
+                    }
+                    continue
+            except Exception:
+                pass
+
+        status[key] = {"state": "not_started", "detail": "Not trained yet", "meta": {}}
+    return status
+
+
 def _stratified_multilabel_split(
     X: np.ndarray,
     y: np.ndarray,
@@ -160,8 +258,8 @@ def _stratified_multilabel_split(
     random_state: int,
 ):
     """
-    Stratified multi-label split keeping rare labels (Equanimity 6.7%, Meditation 7.8%,
-    Self awareness 8.1%) and neutral Total=0 verses evenly balanced across Train/Val/Test.
+    Stratified multi-label split keeping rare labels (Equanimity, Meditation,
+    Self awareness) and neutral Total=0 verses evenly balanced across Train/Val/Test.
     """
     try:
         from iterstrat.ml_stratifiers import MultilabelStratifiedShuffleSplit
@@ -212,11 +310,11 @@ def _make_grad_scaler(use_fp16: bool):
     return torch.cuda.amp.GradScaler(enabled=use_fp16)
 
 
-def safe_torch_load(path: Path, map_location):
+def safe_torch_load(path: Path, map_location, weights_only: bool = True):
     import torch
 
     try:
-        return torch.load(path, map_location=map_location, weights_only=True)
+        return torch.load(path, map_location=map_location, weights_only=weights_only)
     except TypeError:
         return torch.load(path, map_location=map_location)
 
@@ -275,6 +373,10 @@ def build_transformer_classifier(
             self.pool_strategy = pool_strategy
             self.config = AutoConfig.from_pretrained(checkpoint, cache_dir=cache_dir)
 
+            # Prevent `[transformers] use_cache=True is incompatible with gradient checkpointing` warning
+            if gradient_checkpointing and hasattr(self.config, "use_cache"):
+                self.config.use_cache = False
+
             load_kwargs = {"config": self.config, "cache_dir": cache_dir}
             if eager_attention:
                 load_kwargs["attn_implementation"] = "eager"
@@ -285,11 +387,18 @@ def build_transformer_classifier(
                 load_kwargs.pop("attn_implementation", None)
                 self.encoder = AutoModel.from_pretrained(checkpoint, **load_kwargs)
 
-            if gradient_checkpointing and hasattr(self.encoder, "gradient_checkpointing_enable"):
-                try:
-                    self.encoder.gradient_checkpointing_enable()
-                except Exception:
-                    pass
+            # Use newer `activation_checkpointing_enable` (Transformers v5/v6) with clean fallback
+            if gradient_checkpointing:
+                if hasattr(self.encoder, "activation_checkpointing_enable"):
+                    try:
+                        self.encoder.activation_checkpointing_enable()
+                    except Exception:
+                        pass
+                elif hasattr(self.encoder, "gradient_checkpointing_enable"):
+                    try:
+                        self.encoder.gradient_checkpointing_enable()
+                    except Exception:
+                        pass
 
             self._accepts_token_type_ids = (
                 "token_type_ids" in inspect.signature(self.encoder.forward).parameters
@@ -410,11 +519,14 @@ def _train_single_encoder(
     out_dir: Path,
     device,
     use_fp16: bool,
+    csv_path: Path,
+    total_clean_rows: int,
+    resume_from_checkpoint: bool = True,
     step_cb: Callable[[str], None] | None = None,
 ) -> dict:
     import torch
     import torch.nn as nn
-    from torch.utils.data import DataLoader, Dataset
+    from torch.utils.data import DataLoader, Dataset, Subset
     from transformers import get_linear_schedule_with_warmup
 
     meta_spec = TRANSFORMER_CATALOG[model_key]
@@ -424,11 +536,19 @@ def _train_single_encoder(
     grad_accum = int(params["transformer_grad_accum"])
     epochs = int(params["transformer_epochs"])
     lr = float(params["transformer_lr"])
-    grad_ckpt = bool(params["transformer_grad_ckpt"])
+    seed = int(params["random_seed"])
+    # Gradient/activation checkpointing saves VRAM on GPU; on CPU it adds overhead without benefit
+    grad_ckpt = bool(params["transformer_grad_ckpt"]) and (device.type == "cuda")
 
-    # DeBERTa-v3 often converges faster with 3e-5 when user keeps the default 2e-5
     if model_key == "deberta" and abs(lr - 2e-5) < 1e-9:
         lr = 3e-5
+
+    save_dir = out_dir / model_key
+    save_dir.mkdir(parents=True, exist_ok=True)
+    best_weights_path = save_dir / "model_state.pt"
+    resume_ckpt_path = save_dir / "resume_checkpoint.pt"
+    resume_meta_path = save_dir / "resume_meta.json"
+    run_sig = _compute_run_signature(model_key, checkpoint, csv_path, total_clean_rows, params)
 
     clear_vram()
     if step_cb:
@@ -461,7 +581,7 @@ def _train_single_encoder(
     val_ds = _TextDataset(X_val, y_val)
     test_ds = _TextDataset(X_test, y_test)
 
-    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, pin_memory=pin)
+    steps_per_epoch = max(1, (len(train_ds) + batch_size - 1) // batch_size)
     train_eval_loader = DataLoader(train_ds, batch_size=batch_size * 2, shuffle=False)
     val_loader = DataLoader(val_ds, batch_size=batch_size * 2, shuffle=False)
     test_loader = DataLoader(test_ds, batch_size=batch_size * 2, shuffle=False)
@@ -477,7 +597,7 @@ def _train_single_encoder(
 
     criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weights.to(device))
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
-    total_steps = max(1, (len(train_loader) // max(grad_accum, 1)) * epochs)
+    total_steps = max(1, (steps_per_epoch // max(grad_accum, 1)) * epochs)
     scheduler = get_linear_schedule_with_warmup(
         optimizer, num_warmup_steps=int(total_steps * 0.1), num_training_steps=total_steps
     )
@@ -511,22 +631,128 @@ def _train_single_encoder(
         ms_per_sent = ((time.perf_counter() - t_start) * 1000.0) / max(n_items, 1)
         return np.vstack(probs_list), ms_per_sent
 
-    save_dir = out_dir / model_key
-    save_dir.mkdir(parents=True, exist_ok=True)
-    best_weights_path = save_dir / "model_state.pt"
-
-    history = []
+    # ------------------------------------------------------------------
+    # Resume Logic: restore exact epoch & mid-epoch step if interrupted!
+    # ------------------------------------------------------------------
+    history: list[dict] = []
     best_val_f1 = -1.0
+    start_epoch = 1
+    resume_step = 0
+    resume_running_loss = 0.0
+    elapsed_prev_sec = 0.0
+
+    if not resume_from_checkpoint:
+        resume_ckpt_path.unlink(missing_ok=True)
+        resume_meta_path.unlink(missing_ok=True)
+    elif resume_ckpt_path.exists():
+        try:
+            ckpt = safe_torch_load(resume_ckpt_path, map_location=device, weights_only=False)
+            if ckpt.get("run_signature") == run_sig and ckpt.get("label_cols") == LABEL_COLS:
+                model.load_state_dict(ckpt["model_state_dict"])
+                optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+                if ckpt.get("total_epochs") == epochs and "scheduler_state_dict" in ckpt:
+                    scheduler.load_state_dict(ckpt["scheduler_state_dict"])
+                if use_fp16 and ckpt.get("scaler_state_dict"):
+                    try:
+                        scaler.load_state_dict(ckpt["scaler_state_dict"])
+                    except Exception:
+                        pass
+                history = list(ckpt.get("history", []))
+                best_val_f1 = float(ckpt.get("best_val_f1", -1.0))
+                elapsed_prev_sec = float(ckpt.get("elapsed_train_time_sec", 0.0))
+
+                saved_step = int(ckpt.get("in_epoch_step", 0))
+                saved_cur_ep = int(ckpt.get("current_epoch", 1))
+                saved_comp_ep = int(ckpt.get("completed_epochs", 0))
+
+                if saved_step > 0 and saved_cur_ep <= epochs:
+                    start_epoch = saved_cur_ep
+                    resume_step = saved_step
+                    resume_running_loss = float(ckpt.get("running_loss", 0.0))
+                    msg = f"{meta_spec['display_name']}: Resuming Epoch {start_epoch}/{epochs} from batch {resume_step}/{steps_per_epoch}..."
+                else:
+                    start_epoch = saved_comp_ep + 1
+                    resume_step = 0
+                    msg = f"{meta_spec['display_name']}: Resuming from Epoch {start_epoch}/{epochs} ({saved_comp_ep} epochs already cached)..."
+
+                print(f"  [RESUME] {msg}")
+                if step_cb:
+                    step_cb(msg)
+        except Exception as exc:
+            print(f"  [WARN] Could not load resume checkpoint ({exc}); starting fresh.")
+
+    def _save_resume_snapshot(cur_ep: int, comp_ep: int, in_step: int, run_loss: float, t_session_start: float):
+        total_elapsed = elapsed_prev_sec + (time.perf_counter() - t_session_start)
+        snapshot = {
+            "run_signature": run_sig,
+            "label_cols": LABEL_COLS,
+            "dataset_name": csv_path.name,
+            "total_epochs": epochs,
+            "current_epoch": cur_ep,
+            "completed_epochs": comp_ep,
+            "in_epoch_step": in_step,
+            "steps_per_epoch": steps_per_epoch,
+            "running_loss": run_loss,
+            "best_val_f1": best_val_f1,
+            "history": history,
+            "elapsed_train_time_sec": total_elapsed,
+            "model_state_dict": model.state_dict(),
+            "optimizer_state_dict": optimizer.state_dict(),
+            "scheduler_state_dict": scheduler.state_dict(),
+            "scaler_state_dict": scaler.state_dict() if use_fp16 else None,
+        }
+        _atomic_torch_save(snapshot, resume_ckpt_path)
+        _atomic_write_text(
+            resume_meta_path,
+            json.dumps(
+                {
+                    "run_signature": run_sig,
+                    "label_cols": LABEL_COLS,
+                    "dataset_name": csv_path.name,
+                    "total_epochs": epochs,
+                    "current_epoch": cur_ep,
+                    "completed_epochs": comp_ep,
+                    "in_epoch_step": in_step,
+                    "steps_per_epoch": steps_per_epoch,
+                    "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                },
+                indent=2,
+            ),
+        )
+
+    # Periodic mid-epoch checkpoint interval (saves every ~75 batches on large CPU datasets)
+    mid_ckpt_every = 75 if steps_per_epoch >= 100 else 0
     t_train_start = time.perf_counter()
 
-    for epoch in range(1, epochs + 1):
+    for epoch in range(start_epoch, epochs + 1):
+        # Deterministic per-epoch permutation so mid-epoch resume never repeats already-trained batches
+        g = torch.Generator()
+        g.manual_seed(seed + epoch * 1009)
+        perm_indices = torch.randperm(len(train_ds), generator=g).tolist()
+
+        skip_batches = resume_step if epoch == start_epoch else 0
+        skip_samples = skip_batches * batch_size
+        remaining_indices = perm_indices[skip_samples:]
+
+        epoch_loader = DataLoader(
+            Subset(train_ds, remaining_indices),
+            batch_size=batch_size,
+            shuffle=False,
+            pin_memory=pin,
+        )
+
         if step_cb:
-            step_cb(f"{meta_spec['display_name']}: Training epoch {epoch}/{epochs}...")
+            if skip_batches > 0:
+                step_cb(f"{meta_spec['display_name']}: Resuming Epoch {epoch}/{epochs} (batch {skip_batches}/{steps_per_epoch})...")
+            else:
+                step_cb(f"{meta_spec['display_name']}: Training Epoch {epoch}/{epochs}...")
+
         model.train()
         optimizer.zero_grad(set_to_none=True)
-        running_loss = 0.0
+        running_loss = resume_running_loss if (epoch == start_epoch and skip_batches > 0) else 0.0
 
-        for step, batch in enumerate(train_loader, start=1):
+        for local_idx, batch in enumerate(epoch_loader, start=1):
+            step = skip_batches + local_idx
             input_ids = batch["input_ids"].to(device)
             attention_mask = batch["attention_mask"].to(device)
             labels = batch["labels"].to(device)
@@ -545,7 +771,7 @@ def _train_single_encoder(
             scaler.scale(loss).backward()
             running_loss += float(loss.item()) * max(grad_accum, 1)
 
-            if step % max(grad_accum, 1) == 0 or step == len(train_loader):
+            if step % max(grad_accum, 1) == 0 or step == steps_per_epoch:
                 scaler.unscale_(optimizer)
                 nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 scaler.step(optimizer)
@@ -553,7 +779,19 @@ def _train_single_encoder(
                 scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
 
-        train_loss = running_loss / max(len(train_loader), 1)
+            if mid_ckpt_every > 0 and step < steps_per_epoch and (step % mid_ckpt_every == 0):
+                _save_resume_snapshot(epoch, epoch - 1, step, running_loss, t_train_start)
+                if step_cb:
+                    step_cb(
+                        f"{meta_spec['display_name']}: Epoch {epoch}/{epochs} "
+                        f"(batch {step}/{steps_per_epoch} — checkpoint saved)"
+                    )
+
+        # Reset mid-epoch resume markers once epoch completes
+        resume_step = 0
+        resume_running_loss = 0.0
+
+        train_loss = running_loss / max(steps_per_epoch, 1)
         val_probs, _ = _predict(val_loader)
         val_bce = float(
             nn.functional.binary_cross_entropy(
@@ -577,14 +815,20 @@ def _train_single_encoder(
             f"train_loss={train_loss:.4f} | val_loss={val_bce:.4f} | val_macro_f1={val_m05['macro_f1']:.4f}"
         )
 
-        if val_m05["macro_f1"] >= best_val_f1:
-            best_val_f1 = val_m05["macro_f1"]
-            torch.save(model.state_dict(), best_weights_path)
+        if val_m05["macro_f1"] >= best_val_f1 or not best_weights_path.exists():
+            best_val_f1 = max(best_val_f1, val_m05["macro_f1"])
+            _atomic_torch_save(model.state_dict(), best_weights_path)
 
-    train_time_sec = round(time.perf_counter() - t_train_start, 2)
+        # Persist end-of-epoch resume checkpoint atomically
+        _save_resume_snapshot(epoch + 1, epoch, 0, 0.0, t_train_start)
+
+    train_time_sec = round(elapsed_prev_sec + (time.perf_counter() - t_train_start), 2)
 
     # Restore best validation checkpoint for final evaluation
-    model.load_state_dict(safe_torch_load(best_weights_path, map_location=device))
+    if best_weights_path.exists():
+        model.load_state_dict(safe_torch_load(best_weights_path, map_location=device))
+    else:
+        _atomic_torch_save(model.state_dict(), best_weights_path)
     tokenizer.save_pretrained(save_dir)
 
     if step_cb:
@@ -613,13 +857,20 @@ def _train_single_encoder(
         "dropout_rate": meta_spec["dropout_rate"],
         "max_length": max_length,
         "label_cols": LABEL_COLS,
+        "dataset_name": csv_path.name,
+        "run_signature": run_sig,
+        "epochs_trained": epochs,
         "thresholds": {c: round(float(t), 3) for c, t in zip(LABEL_COLS, thresholds)},
         "train_time_sec": train_time_sec,
         "latency_ms_per_sentence": round(float(latency_ms), 3),
     }
-    (save_dir / "bundle_meta.json").write_text(json.dumps(bundle_meta, indent=2), encoding="utf-8")
+    _atomic_write_text(save_dir / "bundle_meta.json", json.dumps(bundle_meta, indent=2))
 
-    del model, optimizer, scheduler, scaler, train_loader, val_loader, test_loader
+    # Clean temporary resume checkpoint now that final model & metadata are safely saved
+    resume_ckpt_path.unlink(missing_ok=True)
+    resume_meta_path.unlink(missing_ok=True)
+
+    del model, optimizer, scheduler, scaler, train_eval_loader, val_loader, test_loader
     clear_vram()
 
     return {
@@ -628,6 +879,8 @@ def _train_single_encoder(
         "family": meta_spec["family"],
         "checkpoint": checkpoint,
         "short_desc": meta_spec["short_desc"],
+        "run_signature": run_sig,
+        "epochs_trained": epochs,
         "thresholds": bundle_meta["thresholds"],
         "train_time_sec": train_time_sec,
         "latency_ms_per_sentence": round(float(latency_ms), 3),
@@ -649,6 +902,8 @@ def _train_sbert_model(
     params: dict,
     out_dir: Path,
     device,
+    csv_path: Path,
+    total_clean_rows: int,
     step_cb: Callable[[str], None] | None = None,
 ) -> dict:
     import torch
@@ -658,6 +913,7 @@ def _train_sbert_model(
     meta_spec = TRANSFORMER_CATALOG["sbert"]
     checkpoint = params["sbert_checkpoint"]
     mlp_epochs = int(params["sbert_mlp_epochs"])
+    run_sig = _compute_run_signature("sbert", checkpoint, csv_path, total_clean_rows, params)
 
     clear_vram()
     if step_cb:
@@ -778,7 +1034,7 @@ def _train_sbert_model(
 
     save_dir = out_dir / "sbert"
     save_dir.mkdir(parents=True, exist_ok=True)
-    torch.save(best_state, save_dir / "mlp_head.pt")
+    _atomic_torch_save(best_state, save_dir / "mlp_head.pt")
 
     bundle_meta = {
         "model_key": "sbert",
@@ -790,11 +1046,14 @@ def _train_sbert_model(
         "hidden_dim": 256,
         "dropout_rate": 0.25,
         "label_cols": LABEL_COLS,
+        "dataset_name": csv_path.name,
+        "run_signature": run_sig,
+        "epochs_trained": mlp_epochs,
         "thresholds": {c: round(float(t), 3) for c, t in zip(LABEL_COLS, thresholds)},
         "train_time_sec": train_time_sec,
         "latency_ms_per_sentence": latency_ms,
     }
-    (save_dir / "bundle_meta.json").write_text(json.dumps(bundle_meta, indent=2), encoding="utf-8")
+    _atomic_write_text(save_dir / "bundle_meta.json", json.dumps(bundle_meta, indent=2))
 
     train_metrics = compute_multilabel_metrics(y_train, train_probs, thresholds)
     val_metrics = compute_multilabel_metrics(y_val, val_probs, thresholds)
@@ -814,6 +1073,8 @@ def _train_sbert_model(
         "family": meta_spec["family"],
         "checkpoint": checkpoint,
         "short_desc": meta_spec["short_desc"],
+        "run_signature": run_sig,
+        "epochs_trained": mlp_epochs,
         "thresholds": bundle_meta["thresholds"],
         "train_time_sec": train_time_sec,
         "latency_ms_per_sentence": latency_ms,
@@ -827,10 +1088,16 @@ def _train_sbert_model(
 def train_all_transformers(
     selected_keys: list[str] | None = None,
     progress_callback: Callable[[float, str], None] | None = None,
+    resume_from_checkpoint: bool = True,
 ) -> dict:
     """
     Train and evaluate selected BERT-family models (BERT, RoBERTa, DeBERTa-v3, SBERT)
     using live parameters from `.env` on the 10-label Bhagavad Gita dataset.
+
+    Resilience features:
+      - Saves each model + updates `transformer_models_metrics.json` immediately on completion.
+      - Saves atomic mid-epoch & end-of-epoch checkpoints so interrupted runs resume cleanly.
+      - Skips models already trained on the exact same dataset/signature when `resume_from_checkpoint=True`.
     """
     ok, missing, dev_info = check_transformer_dependencies()
     if not ok:
@@ -875,7 +1142,7 @@ def train_all_transformers(
     X_val_list = X_val.tolist()
     X_test_list = X_test.tolist()
 
-    # Positive class weights w_c = (N - N_c) / N_c (clamped to [1.0, 12.0] for rare labels like Equanimity)
+    # Positive class weights w_c = (N - N_c) / N_c (clamped to [1.0, 12.0] for rare labels)
     n_tr = len(y_train)
     pos_counts = y_train.sum(axis=0).clip(min=1)
     weights_arr = np.clip((n_tr - pos_counts) / pos_counts, 1.0, 12.0)
@@ -892,6 +1159,27 @@ def train_all_transformers(
             existing_models = {}
 
     results_models = dict(existing_models)
+    device_label = dev_info.get("gpu_name") if device.type == "cuda" and dev_info.get("gpu_name") else "CPU"
+
+    def _persist_metrics_now() -> dict:
+        ordered = {k: results_models[k] for k in ["bert", "roberta", "deberta", "sbert"] if k in results_models}
+        payload = {
+            "trained_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "device": device_label,
+            "fp16_used": use_fp16,
+            "dataset_path": str(csv_path),
+            "dataset_text_col": text_col,
+            "total_clean_rows": int(len(df)),
+            "train_size": int(len(X_train_list)),
+            "val_size": int(len(X_val_list)),
+            "test_size": int(len(X_test_list)),
+            "label_cols": LABEL_COLS,
+            "env_params": params,
+            "models": ordered,
+        }
+        _atomic_write_text(metrics_path, json.dumps(payload, indent=2))
+        return payload
+
     total = len(keys_to_train)
 
     for idx, key in enumerate(keys_to_train):
@@ -901,47 +1189,52 @@ def train_all_transformers(
             if progress_callback:
                 progress_callback(min(0.99, base_frac + frac_offset / max(total, 1)), msg)
 
-        _cb(f"[{idx + 1}/{total}] Starting {TRANSFORMER_CATALOG[key]['display_name']}...", 0.05)
+        meta_spec = TRANSFORMER_CATALOG[key]
+        ckpt_name = params[meta_spec["checkpoint_env_key"]]
+        expected_sig = _compute_run_signature(key, ckpt_name, csv_path, len(df), params)
+        target_eps = int(params["sbert_mlp_epochs"]) if key == "sbert" else int(params["transformer_epochs"])
+
+        # Skip model cleanly if already trained on the exact same dataset/signature & resume is enabled
+        weight_file = out_dir / key / ("mlp_head.pt" if key == "sbert" else "model_state.pt")
+        resume_file = out_dir / key / "resume_checkpoint.pt"
+        if (
+            resume_from_checkpoint
+            and key in results_models
+            and weight_file.exists()
+            and not resume_file.exists()
+            and results_models[key].get("run_signature") == expected_sig
+            and int(results_models[key].get("epochs_trained", 0)) >= target_eps
+        ):
+            msg = f"[{idx + 1}/{total}] {meta_spec['display_name']} already trained on {csv_path.name} — using cached model."
+            print(f"  [CACHED] {msg}")
+            _cb(msg, 0.9)
+            continue
+
+        _cb(f"[{idx + 1}/{total}] Starting {meta_spec['display_name']}...", 0.05)
 
         if key == "sbert":
             res = _train_sbert_model(
                 X_train_list, y_train, X_val_list, y_val, X_test_list, y_test,
-                pos_weights, params, out_dir, device,
+                pos_weights, params, out_dir, device, csv_path, len(df),
                 step_cb=lambda m: _cb(m, 0.5),
             )
         else:
             res = _train_single_encoder(
                 key, X_train_list, y_train, X_val_list, y_val, X_test_list, y_test,
-                pos_weights, params, out_dir, device, use_fp16,
+                pos_weights, params, out_dir, device, use_fp16, csv_path, len(df),
+                resume_from_checkpoint=resume_from_checkpoint,
                 step_cb=lambda m: _cb(m, 0.5),
             )
 
         results_models[key] = res
+        # Save metrics immediately after EACH completed model so progress is never lost
+        _persist_metrics_now()
 
-    # Keep consistent ordering BERT -> RoBERTa -> DeBERTa -> SBERT
-    ordered_models = {k: results_models[k] for k in ["bert", "roberta", "deberta", "sbert"] if k in results_models}
-
-    device_label = dev_info.get("gpu_name") if device.type == "cuda" and dev_info.get("gpu_name") else "CPU"
-    summary_payload = {
-        "trained_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "device": device_label,
-        "fp16_used": use_fp16,
-        "dataset_path": str(csv_path),
-        "dataset_text_col": text_col,
-        "total_clean_rows": int(len(df)),
-        "train_size": int(len(X_train_list)),
-        "val_size": int(len(X_val_list)),
-        "test_size": int(len(X_test_list)),
-        "label_cols": LABEL_COLS,
-        "env_params": params,
-        "models": ordered_models,
-    }
-
-    metrics_path.write_text(json.dumps(summary_payload, indent=2), encoding="utf-8")
+    summary_payload = _persist_metrics_now()
     if progress_callback:
         progress_callback(1.0, "All selected BERT-family models trained & saved!")
 
-    print(f"\nSaved {len(ordered_models)} BERT-family models & metrics to: {out_dir}")
+    print(f"\nSaved {len(summary_payload['models'])} BERT-family models & metrics to: {out_dir}")
     return summary_payload
 
 
