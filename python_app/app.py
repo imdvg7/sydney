@@ -618,11 +618,17 @@ with tab1:
         uploaded_csv = st.file_uploader("Upload CSV file with verses/sentences:", type=["csv"], key="batch_csv_uploader")
 
         if uploaded_csv is not None:
-            try:
-                in_df = pd.read_csv(uploaded_csv, encoding="utf-8-sig")
-            except Exception:
-                uploaded_csv.seek(0)
-                in_df = pd.read_csv(uploaded_csv)
+            in_df = None
+            for enc in ("utf-8-sig", "utf-8", "latin-1"):
+                try:
+                    uploaded_csv.seek(0)
+                    in_df = pd.read_csv(uploaded_csv, encoding=enc)
+                    break
+                except Exception:
+                    continue
+            if in_df is None:
+                st.error("Could not decode the uploaded CSV file. Please save it as UTF-8 CSV.")
+                in_df = pd.DataFrame()
 
             if in_df.empty:
                 st.warning("Uploaded CSV is empty.")
@@ -713,9 +719,9 @@ with tab1:
             st.subheader(f"Batch Analysis Results — `{batch_res['source_file']}` ({batch_res['model_name']})")
 
             # Top KPI Summary Row
-            avg_mi = float(out_df["Mindfulness_Index"].mean())
-            dominant_dim = out_df["Top_Dimension"].value_counts().idxmax()
-            pos_pct = 100.0 * float((out_df["Polarity"] == "Positive").mean())
+            avg_mi = float(out_df["Mindfulness_Index"].mean()) if not out_df.empty else 0.0
+            dominant_dim = out_df["Top_Dimension"].value_counts().idxmax() if not out_df.empty else "None"
+            pos_pct = 100.0 * float((out_df["Polarity"] == "Positive").mean()) if not out_df.empty else 0.0
 
             b1, b2, b3, b4 = st.columns(4)
             b1.metric("Verses Analyzed", str(len(out_df)))

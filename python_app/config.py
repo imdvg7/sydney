@@ -82,14 +82,35 @@ def detect_text_column(columns: list[str]) -> str:
 def load_training_dataframe(csv_path: Path | None = None):
     """
     Load, validate, clean, and deduplicate the foundational multi-label CSV dataset.
+    Handles blank/NaN/inf label cells (coerced safely to 0), float 0.0/1.0 values,
+    UTF-8/Latin-1 encodings, UTF-8 mojibake, and case/whitespace header variations.
     Returns `(df, text_col_name, resolved_path)` where `df[text_col_name]` is cleaned
-    and all 10 `LABEL_COLS` are verified binary integers (0 or 1).
+    and all 10 `LABEL_COLS` are guaranteed finite binary integers (0 or 1).
     """
     import pandas as pd
 
     path = csv_path or find_dataset_csv()
-    df = pd.read_csv(path, encoding="utf-8-sig")
+    df = None
+    last_err = None
+    for enc in ("utf-8-sig", "utf-8", "latin-1"):
+        try:
+            df = pd.read_csv(path, encoding=enc)
+            break
+        except UnicodeDecodeError as exc:
+            last_err = exc
+    if df is None:
+        raise last_err or ValueError(f"Unable to read CSV file: {path}")
+
     df.columns = [str(c).strip() for c in df.columns]
+
+    # Case-insensitive column normalization so minor casing differences still map to LABEL_COLS
+    lower_to_actual = {c.lower(): c for c in df.columns}
+    rename_map = {}
+    for target_col in LABEL_COLS:
+        if target_col not in df.columns and target_col.lower() in lower_to_actual:
+            rename_map[lower_to_actual[target_col.lower()]] = target_col
+    if rename_map:
+        df = df.rename(columns=rename_map)
 
     text_col = detect_text_column(df.columns.tolist())
     missing_labels = [c for c in LABEL_COLS if c not in df.columns]
@@ -99,15 +120,18 @@ def load_training_dataframe(csv_path: Path | None = None):
             f"Found columns: {df.columns.tolist()}"
         )
 
-    df = df.copy()
+    df = df.dropna(how="all").copy()
     df[text_col] = df[text_col].fillna("").astype(str).map(clean_verse_text)
     df = df[df[text_col].str.len() > 0].copy()
 
     for col in LABEL_COLS:
-        df[col] = pd.to_numeric(df[col], errors="raise").astype(int)
-        invalid = set(df[col].unique()) - {0, 1}
-        if invalid:
-            raise ValueError(f"Column '{col}' contains non-binary values: {invalid}")
+        # Coerce blanks, NaNs, strings, or +/-inf safely to finite 0/1 ints (prevents IntCastingNaNError)
+        num = (
+            pd.to_numeric(df[col], errors="coerce")
+            .replace([float("inf"), float("-inf")], float("nan"))
+            .fillna(0.0)
+        )
+        df[col] = (num > 0.0).astype(int)
 
     # Remove exact duplicate verses so Train/Val/Test splits remain strictly leak-free
     df["_dedup_key"] = df[text_col].str.lower()
@@ -380,7 +404,7 @@ def get_transformer_params() -> dict:
 
 
 def find_dataset_csv() -> Path:
-    """Locate the foundational dataset CSV (`train.csv`) using live `.env` constants."""
+    """Locate the foundational dataset CSV (`train.csv` or `demofile.csv`) using live `.env` constants."""
     load_project_env(override=False)
     ds_name = get_env("dataset_file_name", "train.csv")
     ds_dir = resolve_project_path(get_env("dataset_file_dir", "python_app/files"))
@@ -391,6 +415,7 @@ def find_dataset_csv() -> Path:
         ds_dir / ds_name,
         APP_DIR / "files" / ds_name,
         APP_DIR / "files" / "train.csv",
+        APP_DIR / "files" / "demofile.csv",
         APP_DIR / ds_name,
         REPO_ROOT / "public" / "assets" / "aistudio" / ds_name,
         Path.cwd() / "files" / ds_name,

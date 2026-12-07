@@ -54,7 +54,7 @@ def _predict_dataset_probs(verses: list[str]) -> tuple[np.ndarray, str]:
         device = bundle["device"]
 
         if bundle["kind"] == "sbert":
-            embs = bundle["encoder"].encode(verses, normalize_embeddings=True, show_progress_bar=False)
+            embs = bundle["encoder"].encode(verses, normalize_embeddings=True, batch_size=32, show_progress_bar=False)
             with torch.no_grad():
                 probs = torch.sigmoid(
                     bundle["mlp"](torch.tensor(embs, dtype=torch.float32, device=device))
@@ -90,6 +90,14 @@ def export_all_powerbi_tables() -> dict[str, Path]:
     verses = df[text_col].tolist()
     probs_matrix, used_model_name = _predict_dataset_probs(verses)
 
+    def _safe_int(val, fallback: int) -> int:
+        try:
+            if pd.isna(val):
+                return fallback
+            return int(float(val))
+        except Exception:
+            return fallback
+
     pred_rows = []
     for idx, row in df.iterrows():
         verse_text = row[text_col]
@@ -97,7 +105,7 @@ def export_all_powerbi_tables() -> dict[str, Path]:
         active = [col for col, p in probs.items() if p >= DEFAULT_THRESHOLD]
         polarity, vader = get_polarity(verse_text)
         record = {
-            "Verse_ID": int(row["Row"]) if "Row" in df.columns and pd.notna(row["Row"]) else idx + 1,
+            "Verse_ID": _safe_int(row["Row"], idx + 1) if "Row" in df.columns else idx + 1,
             "Verse": verse_text,
             "Scored_By_Model": used_model_name,
             "Top_Dimension": max(probs, key=probs.get),

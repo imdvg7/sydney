@@ -110,7 +110,12 @@ def stratified_multilabel_split(
     return train_test_split(X, y, test_size=test_size, random_state=random_state)
 
 
-def build_model_pipeline(model_key: str, params: dict) -> Pipeline:
+def build_model_pipeline(
+    model_key: str,
+    params: dict,
+    n_train: int = 100,
+    min_class_count: int = 10,
+) -> Pipeline:
     """Construct a clean 2-step TF-IDF + multi-label classifier using `.env` parameters."""
     cw = "balanced" if params["class_weight_mode"] == "balanced" else None
     seed = int(params["random_seed"])
@@ -119,7 +124,7 @@ def build_model_pipeline(model_key: str, params: dict) -> Pipeline:
         max_features=int(params["tfidf_max_features"]),
         stop_words="english",
         sublinear_tf=True,
-        min_df=2,
+        min_df=2 if n_train >= 25 else 1,
     )
 
     if model_key == "logistic_regression":
@@ -138,7 +143,8 @@ def build_model_pipeline(model_key: str, params: dict) -> Pipeline:
             max_iter=3000,
             random_state=seed,
         )
-        clf = OneVsRestClassifier(CalibratedClassifierCV(estimator=base_svm, cv=3))
+        cv_folds = max(2, min(3, int(min_class_count))) if min_class_count >= 2 else 2
+        clf = OneVsRestClassifier(CalibratedClassifierCV(estimator=base_svm, cv=cv_folds))
     elif model_key == "naive_bayes":
         clf = OneVsRestClassifier(ComplementNB(alpha=float(params["nb_alpha"])))
     elif model_key == "random_forest":
@@ -223,7 +229,15 @@ def train_all_models(
             progress_callback(idx - 1, total, f"Training {meta['display_name']} ({idx}/{total})...")
         print(f"[{idx}/{total}] Training {meta['display_name']}...")
 
-        pipeline = build_model_pipeline(key, params)
+        pos_counts = y_train.sum(axis=0)
+        neg_counts = len(y_train) - pos_counts
+        min_cls_cnt = int(min(pos_counts.min(), neg_counts.min()))
+        pipeline = build_model_pipeline(
+            key,
+            params,
+            n_train=len(X_train),
+            min_class_count=min_cls_cnt,
+        )
 
         t0 = time.perf_counter()
         pipeline.fit(X_train, y_train)

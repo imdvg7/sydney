@@ -667,9 +667,9 @@ def _train_sbert_model(
     sbert_cache = str(ensure_writable_hf_cache() / "sentence_transformers")
     encoder = SentenceTransformer(checkpoint, device=str(device), cache_folder=sbert_cache)
 
-    X_train_emb = encoder.encode(X_train, normalize_embeddings=True, show_progress_bar=False)
-    X_val_emb = encoder.encode(X_val, normalize_embeddings=True, show_progress_bar=False)
-    X_test_emb = encoder.encode(X_test, normalize_embeddings=True, show_progress_bar=False)
+    X_train_emb = encoder.encode(X_train, normalize_embeddings=True, batch_size=32, show_progress_bar=False)
+    X_val_emb = encoder.encode(X_val, normalize_embeddings=True, batch_size=32, show_progress_bar=False)
+    X_test_emb = encoder.encode(X_test, normalize_embeddings=True, batch_size=32, show_progress_bar=False)
 
     embed_dim = int(X_train_emb.shape[1])
     mlp = build_sbert_mlp_head(in_dim=embed_dim, hidden_dim=256, num_labels=len(LABEL_COLS), dropout_rate=0.25).to(device)
@@ -738,11 +738,11 @@ def _train_sbert_model(
         test_probs = torch.sigmoid(mlp(X_te_t)).cpu().numpy()
 
     # Timed end-to-end SBERT + MLP inference latency on Test split
-    _ = encoder.encode(X_test, normalize_embeddings=True, show_progress_bar=False)
+    _ = encoder.encode(X_test, normalize_embeddings=True, batch_size=32, show_progress_bar=False)
     if device.type == "cuda":
         torch.cuda.synchronize()
     t_inf = time.perf_counter()
-    emb_timed = encoder.encode(X_test, normalize_embeddings=True, show_progress_bar=False)
+    emb_timed = encoder.encode(X_test, normalize_embeddings=True, batch_size=32, show_progress_bar=False)
     with torch.no_grad():
         _ = torch.sigmoid(mlp(torch.tensor(emb_timed, dtype=torch.float32, device=device)))
     if device.type == "cuda":
