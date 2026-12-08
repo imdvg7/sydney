@@ -231,7 +231,7 @@ def plot_batch_distribution_and_polarity(batch_df: pd.DataFrame):
     return fig
 
 
-def plot_4model_benchmark(models_dict: dict, title: str = "4-Model Performance Comparison (Test Split)"):
+def plot_4model_benchmark(models_dict: dict, title: str = "Model Performance Comparison (Test Split)"):
     metrics_spec = [
         ("subset_accuracy", "Subset Acc"),
         ("label_accuracy", "Label Acc"),
@@ -239,12 +239,12 @@ def plot_4model_benchmark(models_dict: dict, title: str = "4-Model Performance C
         ("macro_recall", "Macro R"),
         ("macro_f1", "Macro F1"),
     ]
-    palette = ["#2b5c8f", "#2e7d5b", "#d97736", "#7c3aed"]
+    palette = ["#2b5c8f", "#2e7d5b", "#d97736", "#7c3aed", "#0f766e", "#be123c", "#ca8a04", "#475569"]
     keys = list(models_dict.keys())
     x = np.arange(len(metrics_spec))
-    width = 0.76 / max(len(keys), 1)
+    width = 0.78 / max(len(keys), 1)
 
-    fig, ax = plt.subplots(figsize=(10.5, 4.5))
+    fig, ax = plt.subplots(figsize=(max(10.0, 8.5 + 0.5 * len(keys)), 4.6))
     for i, key in enumerate(keys):
         res = models_dict[key]
         vals = [res["test"][m] for m, _ in metrics_spec]
@@ -252,15 +252,69 @@ def plot_4model_benchmark(models_dict: dict, title: str = "4-Model Performance C
         bars = ax.bar(x + offset, vals, width=width, label=res["model_name"], color=palette[i % len(palette)])
         for bar in bars:
             h = bar.get_height()
-            ax.text(bar.get_x() + bar.get_width() / 2, h + 0.015, f"{h:.2f}", ha="center", fontsize=7.5)
+            ax.text(
+                bar.get_x() + bar.get_width() / 2,
+                h + 0.015,
+                f"{h:.2f}",
+                ha="center",
+                fontsize=7.0 if len(keys) > 4 else 7.8,
+            )
 
     ax.set_xticks(x)
     ax.set_xticklabels([lbl for _, lbl in metrics_spec])
-    ax.set_ylim(0, 1.14)
+    ax.set_ylim(0, 1.15)
     ax.set_ylabel("Test Set Score")
     ax.set_title(title, fontweight="bold")
     ax.grid(axis="y", linestyle="--", alpha=0.35)
-    ax.legend(loc="lower right", ncol=2, fontsize=8.5)
+    ax.legend(loc="lower right", ncol=2 if len(keys) <= 4 else 3, fontsize=8.0)
+    plt.tight_layout()
+    return fig
+
+
+def plot_metric_pair_chart(
+    models_dict: dict,
+    series_a: tuple[str, str, str, str],
+    series_b: tuple[str, str, str, str],
+    title: str,
+    ylabel: str,
+):
+    """
+    Dedicated single-metric comparison chart (e.g. Precision, Recall, F1-Score, or Accuracy)
+    showing two cleanly labeled bar series per selected model.
+    Each series tuple is: (split_key, metric_key, legend_label, hex_color).
+    """
+    names = [res["model_name"] for res in models_dict.values()]
+    s1_split, s1_key, s1_lbl, s1_col = series_a
+    s2_split, s2_key, s2_lbl, s2_col = series_b
+
+    vals_a = [float(res.get(s1_split, {}).get(s1_key, 0.0)) for res in models_dict.values()]
+    vals_b = [float(res.get(s2_split, {}).get(s2_key, 0.0)) for res in models_dict.values()]
+
+    x = np.arange(len(names))
+    w = 0.34 if len(names) > 1 else 0.24
+
+    fig, ax = plt.subplots(figsize=(max(6.4, 4.6 + 0.65 * len(names)), 4.1))
+    b1 = ax.bar(x - w / 2, vals_a, width=w, label=s1_lbl, color=s1_col)
+    b2 = ax.bar(x + w / 2, vals_b, width=w, label=s2_lbl, color=s2_col)
+    for bars in (b1, b2):
+        for bar in bars:
+            h = bar.get_height()
+            ax.text(
+                bar.get_x() + bar.get_width() / 2,
+                h + 0.015,
+                f"{h:.2f}",
+                ha="center",
+                fontsize=7.8 if len(names) <= 5 else 7.0,
+                fontweight="bold",
+            )
+
+    ax.set_xticks(x)
+    ax.set_xticklabels(names, rotation=18 if len(names) > 3 else 8, ha="right" if len(names) > 3 else "center", fontsize=8.5)
+    ax.set_ylim(0, 1.15)
+    ax.set_ylabel(ylabel)
+    ax.set_title(title, fontweight="bold")
+    ax.grid(axis="y", linestyle="--", alpha=0.35)
+    ax.legend(loc="upper right", fontsize=8.3)
     plt.tight_layout()
     return fig
 
@@ -270,9 +324,9 @@ def plot_train_vs_test_gap(models_dict: dict):
     train_f1 = [res["train"]["macro_f1"] for res in models_dict.values()]
     test_f1 = [res["test"]["macro_f1"] for res in models_dict.values()]
     x = np.arange(len(names))
-    w = 0.34
+    w = 0.34 if len(names) > 1 else 0.24
 
-    fig, ax = plt.subplots(figsize=(7.2, 4.3))
+    fig, ax = plt.subplots(figsize=(max(7.2, 5.2 + 0.6 * len(names)), 4.4))
     b1 = ax.bar(x - w / 2, train_f1, width=w, label="Train Macro-F1", color="#2b5c8f")
     b2 = ax.bar(x + w / 2, test_f1, width=w, label="Test Macro-F1", color="#d97736")
     for bars in (b1, b2):
@@ -281,7 +335,7 @@ def plot_train_vs_test_gap(models_dict: dict):
             ax.text(bar.get_x() + bar.get_width() / 2, h + 0.015, f"{h:.2f}", ha="center", fontsize=8)
 
     ax.set_xticks(x)
-    ax.set_xticklabels(names, rotation=12, ha="right")
+    ax.set_xticklabels(names, rotation=16 if len(names) > 3 else 10, ha="right")
     ax.set_ylim(0, 1.15)
     ax.set_ylabel("Macro F1-Score")
     ax.set_title("Train vs. Test Generalization (Overfitting Check)", fontweight="bold")
@@ -292,18 +346,19 @@ def plot_train_vs_test_gap(models_dict: dict):
 
 
 def plot_epoch_learning_curves(models_dict: dict):
-    """Plot Validation Macro-F1 across training epochs for BERT / RoBERTa / DeBERTa."""
-    encoder_keys = [k for k in ["bert", "roberta", "deberta"] if k in models_dict and models_dict[k].get("history")]
-    if not encoder_keys:
+    """Plot Validation Macro-F1 & Loss curves across training epochs for selected models with epoch history."""
+    curve_keys = [k for k, res in models_dict.items() if res.get("history")]
+    if not curve_keys:
         return None
 
-    palette = {"bert": "#2b5c8f", "roberta": "#2e7d5b", "deberta": "#d97736"}
-    fig, axes = plt.subplots(1, 2, figsize=(11.5, 4.0))
+    palette = {"bert": "#2b5c8f", "roberta": "#2e7d5b", "deberta": "#d97736", "sbert": "#7c3aed"}
+    fallback_colors = ["#0f766e", "#be123c", "#ca8a04", "#475569"]
+    fig, axes = plt.subplots(1, 2, figsize=(11.5, 4.1))
 
-    for key in encoder_keys:
+    for i, key in enumerate(curve_keys):
         res = models_dict[key]
         hist = pd.DataFrame(res["history"])
-        col = palette.get(key, "#334155")
+        col = palette.get(key, fallback_colors[i % len(fallback_colors)])
         axes[0].plot(hist["epoch"], hist["train_loss"], marker="o", linestyle="-", color=col, label=f"{res['model_name']} Train")
         axes[0].plot(hist["epoch"], hist["val_loss"], marker="s", linestyle="--", color=col, alpha=0.7, label=f"{res['model_name']} Val")
         axes[1].plot(hist["epoch"], hist["val_macro_f1"], marker="o", linewidth=2, color=col, label=res["model_name"])
@@ -332,13 +387,14 @@ def plot_per_dimension_heatmap(models_dict: dict):
         dtype=float,
     )
 
-    fig, ax = plt.subplots(figsize=(11.0, 3.9))
+    fig_h = max(2.8, 1.45 + 0.55 * len(model_names))
+    fig, ax = plt.subplots(figsize=(11.0, fig_h))
     im = ax.imshow(matrix, cmap="YlGnBu", vmin=0.0, vmax=1.0, aspect="auto")
     ax.set_yticks(np.arange(len(model_names)))
     ax.set_yticklabels(model_names, fontsize=9)
     ax.set_xticks(np.arange(len(LABEL_COLS)))
     ax.set_xticklabels(LABEL_COLS, rotation=28, ha="right", fontsize=8.5)
-    ax.set_title("Per-Dimension Test F1 Score Across Models", fontweight="bold", pad=10)
+    ax.set_title("Per-Dimension Test F1 Score Across Selected Models", fontweight="bold", pad=10)
 
     for r in range(matrix.shape[0]):
         for c in range(matrix.shape[1]):
@@ -351,23 +407,19 @@ def plot_per_dimension_heatmap(models_dict: dict):
     return fig
 
 
-def render_model_comparison_section(all_data: dict, suite_title: str, show_learning_curves: bool = False):
-    """Shared comparison dashboard renderer for the 4 BERT models (or 4 classical baselines)."""
-    models_dict = all_data.get("models", {})
+def render_model_comparison_section(
+    models_dict: dict,
+    suite_title: str,
+    meta_caption: str = "",
+    env_params_map: dict | None = None,
+):
+    """Shared comparison dashboard renderer for any selected subset of BERT and/or Classical models."""
     if not models_dict:
-        st.warning("Metrics file is empty. Please train models in Tab 2.")
+        st.warning("Select at least one trained model above to display visualizations.")
         return
 
-    meta_parts = [
-        f"Last trained: **{all_data.get('trained_at', 'N/A')}**",
-        f"Rows: **{all_data.get('total_clean_rows', '-')}** (Train: {all_data.get('train_size', '-')}",
-    ]
-    if "val_size" in all_data:
-        meta_parts[-1] += f", Val: {all_data['val_size']}"
-    meta_parts[-1] += f", Test: {all_data.get('test_size', '-')})"
-    if all_data.get("device"):
-        meta_parts.append(f"Hardware: **{all_data['device']}**")
-    st.caption("  |  ".join(meta_parts))
+    if meta_caption:
+        st.caption(meta_caption)
 
     # Top 4 Highlight Cards
     best_f1 = max(models_dict.values(), key=lambda r: r["test"]["macro_f1"])
@@ -389,7 +441,7 @@ def render_model_comparison_section(all_data: dict, suite_title: str, show_learn
         "View Split:",
         options=split_options,
         horizontal=True,
-        key=f"split_radio_{suite_title}",
+        key="viz_split_radio",
     )
 
     if split_filter == "Test Only":
@@ -407,6 +459,7 @@ def render_model_comparison_section(all_data: dict, suite_title: str, show_learn
             m = res[sp]
             table_rows.append({
                 "Model": res["model_name"],
+                "Suite": res.get("_suite_tag", ""),
                 "Architecture / Family": res.get("family", ""),
                 "Checkpoint": res.get("checkpoint", "TF-IDF"),
                 "Split": sp.capitalize(),
@@ -422,26 +475,72 @@ def render_model_comparison_section(all_data: dict, suite_title: str, show_learn
             })
     _render_df(pd.DataFrame(table_rows), hide_index=True)
 
+    # Separate Dedicated Charts for Precision, Recall, F1-Score, and Accuracy (2x2 Grid)
+    st.markdown("#### Separate Metric Visualizations — Precision, Recall, F1-Score & Accuracy")
+    m_row1_left, m_row1_right = st.columns(2)
+    with m_row1_left:
+        st.pyplot(
+            plot_metric_pair_chart(
+                models_dict,
+                series_a=("train", "macro_precision", "Train Macro Precision", "#93c5fd"),
+                series_b=("test", "macro_precision", "Test Macro Precision", "#1d4ed8"),
+                title="Precision Comparison (Train vs. Test Macro Precision)",
+                ylabel="Precision Score",
+            )
+        )
+    with m_row1_right:
+        st.pyplot(
+            plot_metric_pair_chart(
+                models_dict,
+                series_a=("train", "macro_recall", "Train Macro Recall", "#86efac"),
+                series_b=("test", "macro_recall", "Test Macro Recall", "#15803d"),
+                title="Recall Comparison (Train vs. Test Macro Recall)",
+                ylabel="Recall Score",
+            )
+        )
+
+    m_row2_left, m_row2_right = st.columns(2)
+    with m_row2_left:
+        st.pyplot(
+            plot_metric_pair_chart(
+                models_dict,
+                series_a=("test", "macro_f1", "Test Macro F1", "#d97736"),
+                series_b=("test", "micro_f1", "Test Micro F1", "#7c3aed"),
+                title="F1-Score Comparison (Test Macro F1 vs. Micro F1)",
+                ylabel="F1 Score",
+            )
+        )
+    with m_row2_right:
+        st.pyplot(
+            plot_metric_pair_chart(
+                models_dict,
+                series_a=("test", "label_accuracy", "Test Label Accuracy", "#0f766e"),
+                series_b=("test", "subset_accuracy", "Test Subset Accuracy (Exact Match)", "#be123c"),
+                title="Accuracy Comparison (Test Label Acc vs. Subset Acc)",
+                ylabel="Accuracy Score",
+            )
+        )
+
     # Charts Row: Grouped Benchmark + Train vs Test Overfitting Check
+    st.markdown("#### Combined Benchmark & Generalization Check")
     chart_left, chart_right = st.columns([1.35, 1.0])
     with chart_left:
         st.pyplot(plot_4model_benchmark(models_dict, title=f"{suite_title} — Test Benchmark"))
     with chart_right:
         st.pyplot(plot_train_vs_test_gap(models_dict))
 
-    # Epoch Learning Curves (for BERT / RoBERTa / DeBERTa)
-    if show_learning_curves:
-        curve_fig = plot_epoch_learning_curves(models_dict)
-        if curve_fig is not None:
-            st.markdown("#### Transformer Training & Validation Learning Curves")
-            st.pyplot(curve_fig)
+    # Epoch Learning Curves (automatically shown whenever any selected model has epoch history)
+    curve_fig = plot_epoch_learning_curves(models_dict)
+    if curve_fig is not None:
+        st.markdown("#### Transformer Training & Validation Learning Curves")
+        st.pyplot(curve_fig)
 
     # Per-Dimension F1 Heatmap
     st.markdown("#### Per-Dimension Test F1 Breakdown (Where Each Model Differs)")
     st.pyplot(plot_per_dimension_heatmap(models_dict))
 
     # Auto-Generated Overall Difference Summary
-    st.markdown("#### Overall Difference Between Models (Based on Your Trained Dataset Results)")
+    st.markdown("#### Overall Summary Across Selected Models")
     sorted_by_f1 = sorted(models_dict.values(), key=lambda r: r["test"]["macro_f1"], reverse=True)
     top_m = sorted_by_f1[0]
     low_m = sorted_by_f1[-1]
@@ -459,35 +558,51 @@ def render_model_comparison_section(all_data: dict, suite_title: str, show_learn
         winner = max(models_dict.values(), key=lambda r: r["test"]["per_class_f1"].get(dim, 0.0))
         dim_winners[winner["model_name"]].append(dim)
 
-    st.markdown(
-        f"- **Overall F1 Leader:** **{top_m['model_name']}** achieved the highest Test Macro-F1 "
-        f"(**{top_m['test']['macro_f1']:.4f}**) and Label Accuracy (**{top_m['test']['label_accuracy']:.4f}**), "
-        f"outperforming **{low_m['model_name']}** (**{low_m['test']['macro_f1']:.4f}**) by **{f1_spread:.2f} percentage points**.\n"
-        f"- **Generalization vs. Overfitting:** **{best_generalizer[0]}** had the smallest Train–Test Macro-F1 gap "
-        f"(**{best_generalizer[1]:+.4f}**), while **{most_overfit[0]}** had the largest gap "
-        f"(**{most_overfit[1]:+.4f}**).\n"
-        f"- **Speed Trade-Off:** **{fastest['model_name']}** had the lowest inference latency "
-        f"(**{fastest['latency_ms_per_sentence']:.2f} ms/sentence**, trained in **{fastest['train_time_sec']:.1f}s**)."
-    )
+    if len(models_dict) == 1:
+        only_m = top_m
+        only_gap = only_m["train"]["macro_f1"] - only_m["test"]["macro_f1"]
+        st.markdown(
+            f"- **Selected Model:** **{only_m['model_name']}** achieved Test Macro-F1 **{only_m['test']['macro_f1']:.4f}**, "
+            f"Macro Precision **{only_m['test']['macro_precision']:.4f}**, Macro Recall **{only_m['test']['macro_recall']:.4f}**, "
+            f"and Label Accuracy **{only_m['test']['label_accuracy']:.4f}**.\n"
+            f"- **Generalization:** Train–Test Macro-F1 gap is **{only_gap:+.4f}**.\n"
+            f"- **Speed:** Trained in **{only_m.get('train_time_sec', 0.0):.1f}s**, inference latency **{only_m.get('latency_ms_per_sentence', 0.0):.2f} ms/sentence**."
+        )
+    else:
+        st.markdown(
+            f"- **Overall F1 Leader:** **{top_m['model_name']}** achieved the highest Test Macro-F1 "
+            f"(**{top_m['test']['macro_f1']:.4f}**) and Label Accuracy (**{top_m['test']['label_accuracy']:.4f}**), "
+            f"outperforming **{low_m['model_name']}** (**{low_m['test']['macro_f1']:.4f}**) by **{f1_spread:.2f} percentage points**.\n"
+            f"- **Generalization vs. Overfitting:** **{best_generalizer[0]}** had the smallest Train–Test Macro-F1 gap "
+            f"(**{best_generalizer[1]:+.4f}**), while **{most_overfit[0]}** had the largest gap "
+            f"(**{most_overfit[1]:+.4f}**).\n"
+            f"- **Speed Trade-Off:** **{fastest['model_name']}** had the lowest inference latency "
+            f"(**{fastest['latency_ms_per_sentence']:.2f} ms/sentence**, trained in **{fastest['train_time_sec']:.1f}s**)."
+        )
 
-    card_cols = st.columns(len(models_dict))
-    for col, res in zip(card_cols, models_dict.values()):
-        gap_val = res["train"]["macro_f1"] - res["test"]["macro_f1"]
-        won_list = dim_winners.get(res["model_name"], [])
-        with col:
-            st.markdown(f"**{res['model_name']}**")
-            st.caption(res.get("family", ""))
-            st.write(res.get("short_desc", ""))
-            st.caption(
-                f"Test F1: `{res['test']['macro_f1']:.3f}` · "
-                f"Gap: `{gap_val:+.3f}` · "
-                f"Dims Won: `{len(won_list)}/10`"
-            )
-            if won_list:
-                st.caption("Strongest on: " + ", ".join(won_list[:4]) + ("..." if len(won_list) > 4 else ""))
+    # Render model summary cards in neat rows of up to 4 columns
+    model_values = list(models_dict.values())
+    for row_start in range(0, len(model_values), 4):
+        chunk = model_values[row_start : row_start + 4]
+        card_cols = st.columns(len(chunk))
+        for col, res in zip(card_cols, chunk):
+            gap_val = res["train"]["macro_f1"] - res["test"]["macro_f1"]
+            won_list = dim_winners.get(res["model_name"], [])
+            with col:
+                st.markdown(f"**{res['model_name']}**")
+                st.caption(f"{res.get('_suite_tag', '')} · {res.get('family', '')}".strip(" ·"))
+                st.write(res.get("short_desc", ""))
+                st.caption(
+                    f"P: `{res['test']['macro_precision']:.3f}` · R: `{res['test']['macro_recall']:.3f}` · "
+                    f"F1: `{res['test']['macro_f1']:.3f}` · Acc: `{res['test']['label_accuracy']:.3f}`"
+                )
+                st.caption(f"Gap: `{gap_val:+.3f}` · Dims Won: `{len(won_list)}/10`")
+                if won_list:
+                    st.caption("Strongest on: " + ", ".join(won_list[:4]) + ("..." if len(won_list) > 4 else ""))
 
-    with st.expander("`.env` Parameters Used for This Run"):
-        st.json(all_data.get("env_params", {}))
+    if env_params_map:
+        with st.expander("`.env` Parameters Used for These Runs"):
+            st.json(env_params_map)
 
 
 # ------------------------------------------------------------------
@@ -1262,53 +1377,136 @@ with tab2:
         st.code(env_file.read_text(encoding="utf-8"), language="bash")
 
 # ==================================================================
-# TAB 3: MODELS — 4 BERT MODELS SCORING, PERFORMANCE & DIFFERENCES
+# TAB 3: MODELS — VISUALIZATION & COMPARISON (SELECT ALL / INDIVIDUAL)
 # ==================================================================
 with tab3:
-    st.subheader("Models Comparison — BERT vs. RoBERTa vs. DeBERTa-v3 vs. SBERT")
+    st.subheader("Models Comparison & Visualizations")
 
     tr_metrics_path = get_transformer_metrics_path()
-    has_tr = tr_metrics_path.exists()
-    has_cl = ALL_MODELS_METRICS_PATH.exists()
+    tr_data = None
+    cl_data = None
+    stale_warnings: list[str] = []
 
-    suite_choices = ["BERT-Family Models (BERT, RoBERTa, DeBERTa-v3, SBERT)"]
-    if has_cl:
-        suite_choices.append("Classical ML Baselines (LogReg, SVM, Naive Bayes, Random Forest)")
-
-    selected_suite = st.radio("Model Suite to Inspect:", options=suite_choices, horizontal=True)
-
-    if selected_suite.startswith("BERT-Family"):
-        if not has_tr:
-            st.info(
-                "No BERT-family training results found yet. Go to **2. Train Models** and click "
-                "**Save to .env & Train BERT Models** (or run `python python_app/train_transformers.py`)."
-            )
-        else:
-            tr_data = json.loads(tr_metrics_path.read_text(encoding="utf-8"))
-            if not schema_matches_current(tr_data.get("label_cols")):
-                st.warning(
-                    "Saved BERT metrics on disk were trained on an older label schema. "
-                    "Please retrain on the new 10-label `train.csv` in **2. Train Models** to view updated scores."
-                )
+    if tr_metrics_path.exists():
+        try:
+            raw_tr = json.loads(tr_metrics_path.read_text(encoding="utf-8"))
+            if schema_matches_current(raw_tr.get("label_cols")) and raw_tr.get("models"):
+                tr_data = raw_tr
             else:
-                render_model_comparison_section(
-                    tr_data,
-                    suite_title="4 BERT-Family Models",
-                    show_learning_curves=True,
+                stale_warnings.append(
+                    "Saved BERT metrics on disk belong to an older label schema. Retrain in **2. Train Models** to refresh."
                 )
+        except Exception:
+            pass
+
+    if ALL_MODELS_METRICS_PATH.exists():
+        try:
+            raw_cl = json.loads(ALL_MODELS_METRICS_PATH.read_text(encoding="utf-8"))
+            if schema_matches_current(raw_cl.get("label_cols")) and raw_cl.get("models"):
+                cl_data = raw_cl
+            else:
+                stale_warnings.append(
+                    "Saved Classical ML baseline metrics on disk belong to an older label schema. Retrain in **2. Train Models** to refresh."
+                )
+        except Exception:
+            pass
+
+    for warn_msg in stale_warnings:
+        st.warning(warn_msg)
+
+    # Combine all schema-valid trained models (BERT-Family + Classical ML) for flexible selection
+    combined_viz_models: dict[str, dict] = {}
+    bert_viz_keys: list[str] = []
+    classical_viz_keys: list[str] = []
+
+    if tr_data is not None:
+        for k, res in tr_data.get("models", {}).items():
+            tagged = dict(res)
+            tagged["_suite_tag"] = "BERT-Family"
+            combined_viz_models[k] = tagged
+            bert_viz_keys.append(k)
+
+    if cl_data is not None:
+        for k, res in cl_data.get("models", {}).items():
+            tagged = dict(res)
+            tagged["_suite_tag"] = "Classical ML"
+            combined_viz_models[k] = tagged
+            classical_viz_keys.append(k)
+
+    if not combined_viz_models:
+        st.info(
+            "No trained model metrics found yet. Go to **2. Train Models** and train BERT-family "
+            "models and/or Classical ML baselines to view visualizations here."
+        )
     else:
-        cl_data = json.loads(ALL_MODELS_METRICS_PATH.read_text(encoding="utf-8"))
-        if not schema_matches_current(cl_data.get("label_cols")):
-            st.warning(
-                "Saved classical baseline metrics on disk belong to an older label schema. "
-                "Click **Train All 4 Fast Classical Baselines** in **2. Train Models** to refresh them on `train.csv`."
-            )
+        all_viz_keys = list(combined_viz_models.keys())
+
+        # Quick preset selector (Select ALL / BERT-Family Only / Classical ML Only) + Individual multiselect
+        preset_options = ["Select ALL"]
+        if bert_viz_keys and classical_viz_keys:
+            preset_options.extend(["All BERT-Family Models", "All Classical ML Models"])
+
+        viz_preset = st.radio(
+            "Quick Model Filter:",
+            options=preset_options,
+            horizontal=True,
+            key="viz_model_preset_radio",
+        )
+
+        if viz_preset == "All BERT-Family Models":
+            default_viz_keys = list(bert_viz_keys)
+        elif viz_preset == "All Classical ML Models":
+            default_viz_keys = list(classical_viz_keys)
         else:
-            render_model_comparison_section(
-                cl_data,
-                suite_title="4 Classical ML Baselines",
-                show_learning_curves=False,
-            )
+            default_viz_keys = list(all_viz_keys)
+
+        selected_viz_keys = st.multiselect(
+            "Choose Trained Model(s) to Visualize (mix any BERT & Classical models or inspect individually):",
+            options=all_viz_keys,
+            default=default_viz_keys,
+            format_func=lambda k: f"{combined_viz_models[k]['model_name']} ({combined_viz_models[k]['_suite_tag']})",
+            key=f"viz_model_multiselect_{viz_preset}",
+        )
+
+        filtered_models = {k: combined_viz_models[k] for k in selected_viz_keys if k in combined_viz_models}
+
+        # Build clean metadata caption & env params map for the selected suites
+        meta_lines: list[str] = []
+        env_map: dict = {}
+        has_sel_bert = any(k in bert_viz_keys for k in filtered_models)
+        has_sel_cl = any(k in classical_viz_keys for k in filtered_models)
+
+        if has_sel_bert and tr_data is not None:
+            b_parts = [
+                f"**BERT-Family** trained: `{tr_data.get('trained_at', 'N/A')}`",
+                f"Rows: `{tr_data.get('total_clean_rows', '-')}` (Train: {tr_data.get('train_size', '-')}, Val: {tr_data.get('val_size', '-')}, Test: {tr_data.get('test_size', '-')})",
+            ]
+            if tr_data.get("device"):
+                b_parts.append(f"Hardware: `{tr_data['device']}`")
+            meta_lines.append(" · ".join(b_parts))
+            env_map["BERT-Family (.env)"] = tr_data.get("env_params", {})
+
+        if has_sel_cl and cl_data is not None:
+            c_parts = [
+                f"**Classical ML** trained: `{cl_data.get('trained_at', 'N/A')}`",
+                f"Rows: `{cl_data.get('total_clean_rows', '-')}` (Train: {cl_data.get('train_size', '-')}, Test: {cl_data.get('test_size', '-')})",
+            ]
+            meta_lines.append(" · ".join(c_parts))
+            env_map["Classical ML (.env)"] = cl_data.get("env_params", {})
+
+        if has_sel_bert and has_sel_cl:
+            active_suite_title = f"Selected Models ({len(filtered_models)} BERT + Classical)"
+        elif has_sel_bert:
+            active_suite_title = f"Selected BERT-Family Models ({len(filtered_models)})"
+        else:
+            active_suite_title = f"Selected Classical ML Models ({len(filtered_models)})"
+
+        render_model_comparison_section(
+            filtered_models,
+            suite_title=active_suite_title,
+            meta_caption="  \n".join(meta_lines),
+            env_params_map=env_map,
+        )
 
 # ==================================================================
 # TAB 4: POWER BI EXPORT & IMPORT GUIDE
