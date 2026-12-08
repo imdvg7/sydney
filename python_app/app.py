@@ -518,7 +518,6 @@ if not model_registry:
 
 with st.sidebar:
     st.header("Settings")
-    selected_model_label = st.selectbox("Active Model (for Tab 1)", list(model_registry.keys()))
     use_custom_threshold = st.checkbox("Override per-class threshold", value=True)
     threshold = st.slider(
         "Prediction Threshold",
@@ -537,12 +536,13 @@ with st.sidebar:
     else:
         st.caption(f"Install BERT deps: `{' '.join(missing_pkgs)}`")
     st.caption(f"Dataset (.env): `{tr_params['dataset_file_name']}`")
+    st.caption(f"Trained Models Ready: `{len(model_registry)}`")
     st.caption("Schema: `9 Positive Dimensions + Negative`")
     if ACTIVE_ENV_FILE is not None:
         st.caption(f"Config loaded: `{ACTIVE_ENV_FILE.name}`")
     st.markdown(
         "**Workflow:**\n"
-        "1. **Analyze Sentence** (single verse or CSV `verse` upload).\n"
+        "1. **Analyze Sentence** (pick `Select ALL` or any trained model; single verse or CSV `verse` upload).\n"
         "2. **Train Models** with `.env` hyperparameters.\n"
         "3. **Models** to compare all 4 BERT models.\n"
         "4. **Power BI Export** for CSV dashboards."
@@ -550,6 +550,189 @@ with st.sidebar:
 
 if "history" not in st.session_state:
     st.session_state["history"] = []
+
+
+def _run_single_model_inference(text: str, model_label: str, thr_val: float, override_thr: bool) -> dict:
+    """Run single-sentence inference for one model label from `model_registry`."""
+    kind, model_key = model_registry[model_label]
+    if kind == "transformer":
+        loaded = get_cached_transformer(model_key)
+        thr_arg = thr_val if override_thr else None
+        return predict_with_loaded_transformer(text, loaded, threshold_override=thr_arg)
+    if kind == "notebook":
+        return predict_with_notebook_transformer(text, model_key)
+    bundle = get_cached_classical(model_key)
+    return predict_with_simple_model(text, bundle, threshold=thr_val)
+
+
+def _run_batch_model_inference(
+    verses: list[str],
+    model_label: str,
+    thr_val: float,
+    override_thr: bool,
+    progress_cb=None,
+) -> tuple[list[dict], str]:
+    """Run batch CSV inference for one model label from `model_registry`."""
+    kind, model_key = model_registry[model_label]
+    if kind == "transformer":
+        loaded = get_cached_transformer(model_key)
+        thr_arg = thr_val if override_thr else None
+        return predict_batch_sentences(
+            verses,
+            kind="transformer",
+            bundle=loaded,
+            threshold_override=thr_arg,
+            progress_callback=progress_cb,
+        )
+    if kind == "notebook":
+        rows_out = []
+        used_name = model_label
+        for idx_v, v_txt in enumerate(verses, start=1):
+            if progress_cb:
+                progress_cb(idx_v / max(len(verses), 1), f"Scoring verse {idx_v}/{len(verses)}...")
+            r_v = predict_with_notebook_transformer(v_txt, model_key)
+            used_name = r_v["model_used"]
+            rows_out.append({
+                "Row": idx_v,
+                "Verse": r_v["sentence"],
+                "Model": used_name,
+                "Mindfulness_Index": r_v["mindfulness_index"],
+                "Negative_Score": r_v.get("negative_score", 0.0),
+                "Polarity": r_v["polarity"],
+                "VADER_Score": r_v["vader_compound"],
+                "Top_Dimension": r_v["top_label"],
+                "Active_Values": len(r_v["active_labels"]),
+                "Predicted_Labels": ", ".join(r_v["active_labels"]) or "None",
+                **{f"Prob_{k}": v for k, v in r_v["probabilities"].items()},
+            })
+        return rows_out, used_name
+    bundle = get_cached_classical(model_key)
+    return predict_batch_sentences(
+        verses,
+        kind="classical",
+        bundle=bundle,
+        threshold_override=thr_val,
+        progress_callback=progress_cb,
+    )
+
+
+def _render_single_result_detail(result: dict, thr_val: float):
+    """Render full KPI row, status banner, bar/radar charts, and top words for one model result."""
+    neg_score = result.get("negative_score", result["probabilities"].get(NEGATIVE_COL, 0.0))
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Mindfulness Index", f"{result['mindfulness_index']:.1f} / 100")
+    c2.metric("Top Dimension", result["top_label"])
+    c3.metric("Negative Score", f"{neg_score * 100:.1f}%")
+    c4.metric("Sentiment Polarity", f"{result['polarity']} ({result['vader_compound']:+.2f})")
+
+    pos_active = [lbl for lbl in result["active_labels"] if lbl != NEGATIVE_COL]
+    neg_active = NEGATIVE_COL in result["active_labels"]
+    if pos_active and neg_active:
+        st.warning(
+            f"**Mixed Verse ({result['model_used']}):** Positive -> "
+            + "  |  ".join(pos_active)
+            + "   •   Flagged -> **Negative**"
+        )
+    elif neg_active:
+        st.error(f"**Negative / Shadow Theme Detected ({result['model_used']}):** Negative ({neg_score:.2f})")
+    elif pos_active:
+        st.success(f"**Detected Mindfulness Values ({result['model_used']}):** " + "  |  ".join(pos_active))
+    else:
+        st.info("Neutral narrative verse (no label exceeded threshold). Try lowering the threshold in the sidebar.")
+
+    col_left, col_right = st.columns([1.2, 1.0])
+    with col_left:
+        st.pyplot(plot_horizontal_bars(result["probabilities"], thr_val))
+    with col_right:
+        st.pyplot(plot_radar_chart(result["probabilities"], sbert_sim=result.get("sbert_alignment")))
+
+    if result["top_words"]:
+        st.subheader(f"Top Influential Words for '{result['top_label']}'")
+        words_df = pd.DataFrame(
+            result["top_words"],
+            columns=["Word / Phrase", result.get("explain_metric", "Score")],
+        )
+        _render_df(words_df, hide_index=True)
+
+
+def _render_single_batch_report(
+    out_df: pd.DataFrame,
+    model_name: str,
+    source_file: str,
+    batch_thr: float,
+    key_suffix: str,
+):
+    """Render full Batch CSV KPIs, table, download, Real Label Counts + aggregate charts, and verse inspector."""
+    avg_mi = float(out_df["Mindfulness_Index"].mean()) if not out_df.empty else 0.0
+    dominant_dim = out_df["Top_Dimension"].value_counts().idxmax() if not out_df.empty else "None"
+    pos_pct = 100.0 * float((out_df["Polarity"] == "Positive").mean()) if not out_df.empty else 0.0
+
+    b1, b2, b3, b4 = st.columns(4)
+    b1.metric("Verses Analyzed", str(len(out_df)))
+    b2.metric("Avg Mindfulness Index", f"{avg_mi:.1f} / 100")
+    b3.metric("Most Common Top Value", dominant_dim)
+    b4.metric("Positive Polarity", f"{pos_pct:.1f}%")
+
+    st.markdown("#### Structured Results Table")
+    summary_cols = [
+        c for c in [
+            "Row", "Verse", "Mindfulness_Index", "Negative_Score", "Polarity",
+            "VADER_Score", "Top_Dimension", "Active_Values", "Predicted_Labels",
+        ]
+        if c in out_df.columns
+    ]
+    _render_df(out_df[summary_cols], hide_index=True)
+
+    safe_model_tag = "".join(ch if ch.isalnum() else "_" for ch in model_name)[:30].strip("_").lower()
+    dl_col1, _ = st.columns([1.6, 1.8])
+    dl_col1.download_button(
+        f"Download Output CSV — {model_name}",
+        data=out_df.to_csv(index=False).encode("utf-8"),
+        file_name=f"analyzed_{safe_model_tag}_{source_file}",
+        mime="text/csv",
+        type="primary",
+        key=f"download_batch_csv_{key_suffix}",
+    )
+    with st.expander("View Full Table Including All 10 Dimension Probabilities"):
+        _render_df(out_df, hide_index=True)
+
+    st.markdown("#### Aggregate Mindfulness Visualizations")
+    avg_probs = {col: round(float(out_df[f"Prob_{col}"].mean()), 4) for col in LABEL_COLS if f"Prob_{col}" in out_df.columns}
+
+    cnt_l, cnt_r = st.columns([1.25, 1.0])
+    with cnt_l:
+        st.pyplot(plot_predicted_label_counts(out_df, title_prefix="Real Predicted Label Counts"))
+    with cnt_r:
+        st.pyplot(plot_horizontal_bars(avg_probs, batch_thr))
+
+    rad_l, rad_r = st.columns([1.0, 1.4])
+    with rad_l:
+        st.pyplot(plot_radar_chart(avg_probs))
+    with rad_r:
+        st.pyplot(plot_batch_distribution_and_polarity(out_df))
+
+    if not out_df.empty:
+        st.markdown("#### Inspect Individual Verse from Uploaded CSV")
+        row_idx = st.selectbox(
+            "Pick a verse to inspect its individual chart:",
+            options=list(range(len(out_df))),
+            format_func=lambda i: f"Row {out_df.iloc[i]['Row']}: {str(out_df.iloc[i]['Verse'])[:95]}",
+            key=f"batch_verse_inspector_{key_suffix}",
+        )
+        sel_row = out_df.iloc[row_idx]
+        sel_probs = {col: float(sel_row[f"Prob_{col}"]) for col in LABEL_COLS if f"Prob_{col}" in out_df.columns}
+        st.caption(
+            f"**Verse:** {sel_row['Verse']}  \n"
+            f"**Mindfulness Index:** `{sel_row['Mindfulness_Index']:.1f} / 100` · "
+            f"**Polarity:** `{sel_row['Polarity']} ({sel_row['VADER_Score']:+.2f})` · "
+            f"**Predicted Labels:** `{sel_row['Predicted_Labels']}`"
+        )
+        d_l, d_r = st.columns([1.2, 1.0])
+        with d_l:
+            st.pyplot(plot_horizontal_bars(sel_probs, batch_thr))
+        with d_r:
+            st.pyplot(plot_radar_chart(sel_probs))
+
 
 tab1, tab2, tab3, tab4 = st.tabs([
     "1. Analyze Sentence",
@@ -562,10 +745,28 @@ tab1, tab2, tab3, tab4 = st.tabs([
 # TAB 1: LIVE SENTENCE INPUT OR BATCH CSV UPLOAD (`verse` COLUMN)
 # ==================================================================
 with tab1:
+    # Model selector radio buttons: Select ALL first, followed by every available trained model
+    available_model_labels = list(model_registry.keys())
+    model_radio_options = ["Select ALL"] + available_model_labels
+    selected_analyze_option = st.radio(
+        "Choose Trained Model(s) to Analyze With:",
+        options=model_radio_options,
+        horizontal=True,
+        key="analyze_model_radio",
+    )
+    active_model_labels = (
+        available_model_labels if selected_analyze_option == "Select ALL" else [selected_analyze_option]
+    )
+    if selected_analyze_option == "Select ALL":
+        st.caption(f"Running predictions across **all {len(active_model_labels)} available trained model(s)**: " + " · ".join(active_model_labels))
+    else:
+        st.caption(f"Active model: **{selected_analyze_option}**")
+
     input_mode = st.radio(
         "Input Mode:",
         options=["Single Sentence", "Batch CSV Upload (verse column)"],
         horizontal=True,
+        key="analyze_input_mode_radio",
     )
 
     if input_mode == "Single Sentence":
@@ -579,92 +780,99 @@ with tab1:
             placeholder="Type or paste a sentence here...",
         )
 
-        if st.button("Analyze Sentence", type="primary"):
+        analyze_btn_label = (
+            f"Analyze Sentence ({len(active_model_labels)} Models)"
+            if selected_analyze_option == "Select ALL" and len(active_model_labels) > 1
+            else "Analyze Sentence"
+        )
+        if st.button(analyze_btn_label, type="primary", key="run_single_analyze_btn"):
             if not sentence.strip():
                 st.warning("Please enter a sentence first.")
             else:
-                kind, model_key = model_registry[selected_model_label]
-                with st.spinner(f"Running {selected_model_label}..."):
-                    if kind == "transformer":
-                        loaded = get_cached_transformer(model_key)
-                        thr_arg = threshold if use_custom_threshold else None
-                        result = predict_with_loaded_transformer(sentence.strip(), loaded, threshold_override=thr_arg)
-                    elif kind == "notebook":
-                        result = predict_with_notebook_transformer(sentence.strip(), model_key)
-                    else:
-                        bundle = get_cached_classical(model_key)
-                        result = predict_with_simple_model(sentence.strip(), bundle, threshold=threshold)
-
-                log_row = {
-                    "Sentence": result["sentence"],
-                    "Model": result["model_used"],
-                    "Mindfulness_Index": result["mindfulness_index"],
-                    "Negative_Score": result.get("negative_score", result["probabilities"].get(NEGATIVE_COL, 0.0)),
-                    "Polarity": result["polarity"],
-                    "Top_Dimension": result["top_label"],
-                    "Predicted_Labels": ", ".join(result["active_labels"]) or "None",
-                    **{f"Prob_{k}": v for k, v in result["probabilities"].items()},
-                }
-                st.session_state["history"].append(log_row)
-
-                neg_score = result.get("negative_score", result["probabilities"].get(NEGATIVE_COL, 0.0))
-                c1, c2, c3, c4 = st.columns(4)
-                c1.metric("Mindfulness Index", f"{result['mindfulness_index']:.1f} / 100")
-                c2.metric("Top Dimension", result["top_label"])
-                c3.metric("Negative Score", f"{neg_score * 100:.1f}%")
-                c4.metric("Sentiment Polarity", f"{result['polarity']} ({result['vader_compound']:+.2f})")
-
-                pos_active = [lbl for lbl in result["active_labels"] if lbl != NEGATIVE_COL]
-                neg_active = NEGATIVE_COL in result["active_labels"]
-                if pos_active and neg_active:
-                    st.warning(
-                        f"**Mixed Verse ({result['model_used']}):** Positive -> "
-                        + "  |  ".join(pos_active)
-                        + "   •   Flagged -> **Negative**"
-                    )
-                elif neg_active:
-                    st.error(f"**Negative / Shadow Theme Detected ({result['model_used']}):** Negative ({neg_score:.2f})")
-                elif pos_active:
-                    st.success(f"**Detected Mindfulness Values ({result['model_used']}):** " + "  |  ".join(pos_active))
+                run_results: list[tuple[str, dict]] = []
+                if len(active_model_labels) == 1:
+                    m_lbl = active_model_labels[0]
+                    with st.spinner(f"Running {m_lbl}..."):
+                        res = _run_single_model_inference(sentence.strip(), m_lbl, threshold, use_custom_threshold)
+                    run_results.append((m_lbl, res))
                 else:
-                    st.info("Neutral narrative verse (no label exceeded threshold). Try lowering the threshold in the sidebar.")
+                    prog_s = st.progress(0.0, text="Running all trained models...")
+                    for i, m_lbl in enumerate(active_model_labels, start=1):
+                        prog_s.progress((i - 0.5) / len(active_model_labels), text=f"Scoring with {m_lbl} ({i}/{len(active_model_labels)})...")
+                        res = _run_single_model_inference(sentence.strip(), m_lbl, threshold, use_custom_threshold)
+                        run_results.append((m_lbl, res))
+                        prog_s.progress(i / len(active_model_labels), text=f"Finished {m_lbl} ({i}/{len(active_model_labels)})")
+                    prog_s.empty()
 
-                col_left, col_right = st.columns([1.2, 1.0])
-                with col_left:
-                    st.pyplot(plot_horizontal_bars(result["probabilities"], threshold))
-                with col_right:
-                    st.pyplot(plot_radar_chart(result["probabilities"], sbert_sim=result.get("sbert_alignment")))
+                for _, result in run_results:
+                    log_row = {
+                        "Sentence": result["sentence"],
+                        "Model": result["model_used"],
+                        "Mindfulness_Index": result["mindfulness_index"],
+                        "Negative_Score": result.get("negative_score", result["probabilities"].get(NEGATIVE_COL, 0.0)),
+                        "Polarity": result["polarity"],
+                        "Top_Dimension": result["top_label"],
+                        "Predicted_Labels": ", ".join(result["active_labels"]) or "None",
+                        **{f"Prob_{k}": v for k, v in result["probabilities"].items()},
+                    }
+                    st.session_state["history"].append(log_row)
 
-                if result["top_words"]:
-                    st.subheader(f"Top Influential Words for '{result['top_label']}'")
-                    words_df = pd.DataFrame(
-                        result["top_words"],
-                        columns=["Word / Phrase", result.get("explain_metric", "Score")],
-                    )
-                    _render_df(words_df, hide_index=True)
+                st.session_state["last_single_results"] = {
+                    "items": run_results,
+                    "threshold": threshold,
+                }
 
-        # Side-by-side live comparison across all trained BERT models on the current sentence
-        if len(trained_transformers) >= 2 and sentence.strip():
-            with st.expander("Compare All Trained BERT Models on This Sentence"):
-                if st.button("Run All Trained BERT Models Side-by-Side"):
-                    comp_rows = []
-                    prog = st.progress(0.0, text="Comparing models...")
-                    for i, (t_key, t_name) in enumerate(trained_transformers, start=1):
-                        prog.progress(i / len(trained_transformers), text=f"Scoring with {t_name}...")
-                        loaded = get_cached_transformer(t_key)
-                        res = predict_with_loaded_transformer(
-                            sentence.strip(), loaded, threshold_override=threshold if use_custom_threshold else None
-                        )
-                        comp_rows.append({
-                            "Model": t_name,
-                            "Mindfulness Index": res["mindfulness_index"],
-                            "Negative Score": res.get("negative_score", 0.0),
-                            "Top Dimension": res["top_label"],
-                            "Top Prob": res["probabilities"][res["top_label"]],
-                            "Active Labels": ", ".join(res["active_labels"]) or "None",
-                        })
-                    prog.empty()
-                    _render_df(pd.DataFrame(comp_rows), hide_index=True)
+        if "last_single_results" in st.session_state:
+            last_single = st.session_state["last_single_results"]
+            run_results = last_single["items"]
+            run_thr = last_single["threshold"]
+
+            if len(run_results) == 1:
+                _, only_res = run_results[0]
+                _render_single_result_detail(only_res, run_thr)
+            elif len(run_results) > 1:
+                st.markdown("#### All Trained Models — Side-by-Side Comparison")
+                comp_rows = []
+                for m_lbl, res in run_results:
+                    comp_rows.append({
+                        "Model": res["model_used"],
+                        "Mindfulness Index": res["mindfulness_index"],
+                        "Negative Score": res.get("negative_score", res["probabilities"].get(NEGATIVE_COL, 0.0)),
+                        "Polarity": f"{res['polarity']} ({res['vader_compound']:+.2f})",
+                        "Top Dimension": res["top_label"],
+                        "Top Prob": res["probabilities"][res["top_label"]],
+                        "Predicted Labels": ", ".join(res["active_labels"]) or "None",
+                    })
+                _render_df(pd.DataFrame(comp_rows), hide_index=True)
+
+                # Consensus / Ensemble Average across all selected models
+                ens_probs = {
+                    col: round(float(np.mean([r["probabilities"].get(col, 0.0) for _, r in run_results])), 4)
+                    for col in LABEL_COLS
+                }
+                ens_mi = round(float(np.mean([r["mindfulness_index"] for _, r in run_results])), 2)
+                ens_neg = round(float(np.mean([r.get("negative_score", 0.0) for _, r in run_results])), 4)
+                ens_top = max(ens_probs, key=ens_probs.get)
+
+                st.markdown("#### Detailed Visuals by Model")
+                sub_tab_names = ["Ensemble Average"] + [lbl for lbl, _ in run_results]
+                sub_tabs = st.tabs(sub_tab_names)
+
+                with sub_tabs[0]:
+                    e1, e2, e3, e4 = st.columns(4)
+                    e1.metric("Avg Mindfulness Index", f"{ens_mi:.1f} / 100")
+                    e2.metric("Consensus Top Dimension", ens_top)
+                    e3.metric("Avg Negative Score", f"{ens_neg * 100:.1f}%")
+                    e4.metric("Models Averaged", str(len(run_results)))
+                    el, er = st.columns([1.2, 1.0])
+                    with el:
+                        st.pyplot(plot_horizontal_bars(ens_probs, run_thr))
+                    with er:
+                        st.pyplot(plot_radar_chart(ens_probs))
+
+                for tab_obj, (_, res) in zip(sub_tabs[1:], run_results):
+                    with tab_obj:
+                        _render_single_result_detail(res, run_thr)
 
         if st.session_state["history"]:
             st.divider()
@@ -680,6 +888,7 @@ with tab1:
                 data=hist_df.to_csv(index=False).encode("utf-8"),
                 file_name="custom_analyzed_sentences.csv",
                 mime="text/csv",
+                key="download_session_history_btn",
             )
 
     else:
@@ -721,56 +930,43 @@ with tab1:
                 with st.expander("Preview Uploaded CSV (First 5 Rows)"):
                     _render_df(in_df.head(5), hide_index=True)
 
-                if st.button("Analyze CSV Verses", type="primary", key="run_batch_csv_btn"):
+                batch_btn_label = (
+                    f"Analyze CSV Verses ({len(active_model_labels)} Models)"
+                    if selected_analyze_option == "Select ALL" and len(active_model_labels) > 1
+                    else "Analyze CSV Verses"
+                )
+                if st.button(batch_btn_label, type="primary", key="run_batch_csv_btn"):
                     if not valid_verses:
                         st.warning(f"No non-empty text found in column `{text_col}`.")
                     else:
-                        kind, model_key = model_registry[selected_model_label]
-                        prog_batch = st.progress(0.0, text=f"Loading {selected_model_label}...")
+                        prog_batch = st.progress(0.0, text="Initializing batch inference...")
+                        per_model_results: list[dict] = []
+                        n_models = len(active_model_labels)
                         try:
-                            if kind == "transformer":
-                                loaded = get_cached_transformer(model_key)
-                                thr_arg = threshold if use_custom_threshold else None
-                                rows_out, used_name = predict_batch_sentences(
+                            for m_idx, m_lbl in enumerate(active_model_labels):
+                                base_f = m_idx / max(n_models, 1)
+
+                                def _batch_cb(frac: float, msg: str, _base=base_f, _lbl=m_lbl, _idx=m_idx):
+                                    overall = min(0.99, _base + (frac / max(n_models, 1)))
+                                    prefix = f"[{_idx + 1}/{n_models} {_lbl}] " if n_models > 1 else ""
+                                    prog_batch.progress(max(0.0, overall), text=f"{prefix}{msg}")
+
+                                rows_out, used_name = _run_batch_model_inference(
                                     valid_verses,
-                                    kind="transformer",
-                                    bundle=loaded,
-                                    threshold_override=thr_arg,
-                                    progress_callback=lambda f, m: prog_batch.progress(max(0.0, min(1.0, f)), text=m),
+                                    m_lbl,
+                                    threshold,
+                                    use_custom_threshold,
+                                    progress_cb=_batch_cb,
                                 )
-                            elif kind == "notebook":
-                                rows_out = []
-                                used_name = selected_model_label
-                                for idx_v, v_txt in enumerate(valid_verses, start=1):
-                                    prog_batch.progress(idx_v / len(valid_verses), text=f"Scoring verse {idx_v}/{len(valid_verses)}...")
-                                    r_v = predict_with_notebook_transformer(v_txt, model_key)
-                                    used_name = r_v["model_used"]
-                                    rows_out.append({
-                                        "Row": idx_v,
-                                        "Verse": r_v["sentence"],
-                                        "Model": used_name,
-                                        "Mindfulness_Index": r_v["mindfulness_index"],
-                                        "Negative_Score": r_v.get("negative_score", 0.0),
-                                        "Polarity": r_v["polarity"],
-                                        "VADER_Score": r_v["vader_compound"],
-                                        "Top_Dimension": r_v["top_label"],
-                                        "Active_Values": len(r_v["active_labels"]),
-                                        "Predicted_Labels": ", ".join(r_v["active_labels"]) or "None",
-                                        **{f"Prob_{k}": v for k, v in r_v["probabilities"].items()},
-                                    })
-                            else:
-                                bundle = get_cached_classical(model_key)
-                                rows_out, used_name = predict_batch_sentences(
-                                    valid_verses,
-                                    kind="classical",
-                                    bundle=bundle,
-                                    threshold_override=threshold,
-                                    progress_callback=lambda f, m: prog_batch.progress(max(0.0, min(1.0, f)), text=m),
-                                )
+                                per_model_results.append({
+                                    "label": m_lbl,
+                                    "model_name": used_name,
+                                    "df": pd.DataFrame(rows_out),
+                                })
+
                             prog_batch.empty()
                             st.session_state["batch_csv_result"] = {
-                                "df": pd.DataFrame(rows_out),
-                                "model_name": used_name,
+                                "per_model": per_model_results,
                                 "threshold": threshold,
                                 "source_file": uploaded_csv.name,
                             }
@@ -778,87 +974,71 @@ with tab1:
                             prog_batch.empty()
                             st.error(f"Batch CSV analysis failed: {exc}")
 
-        # Render persisted Batch CSV results (structured table + CSV download + charts + verse drill-down)
+        # Render persisted Batch CSV results (single model OR all trained models side-by-side)
         if "batch_csv_result" in st.session_state:
             batch_res = st.session_state["batch_csv_result"]
-            out_df = batch_res["df"]
+            per_model_list = batch_res.get("per_model")
+            # Backward safety if an older single-df session state exists
+            if not per_model_list and "df" in batch_res:
+                per_model_list = [{
+                    "label": batch_res.get("model_name", "Model"),
+                    "model_name": batch_res.get("model_name", "Model"),
+                    "df": batch_res["df"],
+                }]
             batch_thr = batch_res["threshold"]
+            source_file = batch_res["source_file"]
 
             st.divider()
-            st.subheader(f"Batch Analysis Results — `{batch_res['source_file']}` ({batch_res['model_name']})")
+            if len(per_model_list) == 1:
+                item = per_model_list[0]
+                st.subheader(f"Batch Analysis Results — `{source_file}` ({item['model_name']})")
+                _render_single_batch_report(
+                    item["df"],
+                    item["model_name"],
+                    source_file,
+                    batch_thr,
+                    key_suffix="single_0",
+                )
+            elif len(per_model_list) > 1:
+                st.subheader(f"Batch Analysis Results — `{source_file}` (All {len(per_model_list)} Trained Models)")
 
-            # Top KPI Summary Row
-            avg_mi = float(out_df["Mindfulness_Index"].mean()) if not out_df.empty else 0.0
-            dominant_dim = out_df["Top_Dimension"].value_counts().idxmax() if not out_df.empty else "None"
-            pos_pct = 100.0 * float((out_df["Polarity"] == "Positive").mean()) if not out_df.empty else 0.0
+                # Cross-Model Summary Table
+                st.markdown("#### All Trained Models — Batch Summary Comparison")
+                comp_batch_rows = []
+                for item in per_model_list:
+                    mdf = item["df"]
+                    comp_batch_rows.append({
+                        "Model": item["model_name"],
+                        "Verses": len(mdf),
+                        "Avg Mindfulness Index": round(float(mdf["Mindfulness_Index"].mean()), 2) if not mdf.empty else 0.0,
+                        "Avg Negative Score": round(float(mdf["Negative_Score"].mean()), 4) if "Negative_Score" in mdf.columns and not mdf.empty else 0.0,
+                        "Most Common Top Value": mdf["Top_Dimension"].value_counts().idxmax() if not mdf.empty else "None",
+                        "Positive Polarity %": round(100.0 * float((mdf["Polarity"] == "Positive").mean()), 1) if not mdf.empty else 0.0,
+                    })
+                _render_df(pd.DataFrame(comp_batch_rows), hide_index=True)
 
-            b1, b2, b3, b4 = st.columns(4)
-            b1.metric("Verses Analyzed", str(len(out_df)))
-            b2.metric("Avg Mindfulness Index", f"{avg_mi:.1f} / 100")
-            b3.metric("Most Common Top Value", dominant_dim)
-            b4.metric("Positive Polarity", f"{pos_pct:.1f}%")
+                combined_df = pd.concat([item["df"] for item in per_model_list], ignore_index=True)
+                st.download_button(
+                    f"Download Combined Output CSV (All {len(per_model_list)} Models)",
+                    data=combined_df.to_csv(index=False).encode("utf-8"),
+                    file_name=f"analyzed_all_models_{source_file}",
+                    mime="text/csv",
+                    type="primary",
+                    key="download_batch_csv_combined_all",
+                )
 
-            # Structured Output Table + 1-Click CSV Download
-            st.markdown("#### Structured Results Table")
-            summary_cols = [
-                c for c in [
-                    "Row", "Verse", "Mindfulness_Index", "Negative_Score", "Polarity",
-                    "VADER_Score", "Top_Dimension", "Active_Values", "Predicted_Labels",
-                ]
-                if c in out_df.columns
-            ]
-            _render_df(out_df[summary_cols], hide_index=True)
+                # Per-Model Detailed Sub-Tabs (tables, Real Label Counts chart, probability charts, verse drill-down)
+                model_tabs = st.tabs([item["label"] for item in per_model_list])
+                for m_i, (m_tab, item) in enumerate(zip(model_tabs, per_model_list)):
+                    with m_tab:
+                        _render_single_batch_report(
+                            item["df"],
+                            item["model_name"],
+                            source_file,
+                            batch_thr,
+                            key_suffix=f"multi_{m_i}",
+                        )
 
-            dl_col1, dl_col2 = st.columns([1.4, 2.0])
-            dl_col1.download_button(
-                "Download Full Output CSV (with all 10 Probabilities)",
-                data=out_df.to_csv(index=False).encode("utf-8"),
-                file_name=f"analyzed_{batch_res['source_file']}",
-                mime="text/csv",
-                type="primary",
-                key="download_batch_csv_btn",
-            )
-            with st.expander("View Full Table Including All 10 Dimension Probabilities"):
-                _render_df(out_df, hide_index=True)
-
-            # Aggregate Charts across all uploaded verses
-            st.markdown("#### Aggregate Mindfulness Visualizations")
-            avg_probs = {col: round(float(out_df[f"Prob_{col}"].mean()), 4) for col in LABEL_COLS if f"Prob_{col}" in out_df.columns}
-
-            # Real Predicted Label Counts chart (e.g. out of N verses: Wisdom = 7, Negative = 6, ...)
-            cnt_l, cnt_r = st.columns([1.25, 1.0])
-            with cnt_l:
-                st.pyplot(plot_predicted_label_counts(out_df, title_prefix="Real Predicted Label Counts"))
-            with cnt_r:
-                st.pyplot(plot_horizontal_bars(avg_probs, batch_thr))
-
-            rad_l, rad_r = st.columns([1.0, 1.4])
-            with rad_l:
-                st.pyplot(plot_radar_chart(avg_probs))
-            with rad_r:
-                st.pyplot(plot_batch_distribution_and_polarity(out_df))
-
-            # Individual Verse Drill-Down Inspector
-            st.markdown("#### Inspect Individual Verse from Uploaded CSV")
-            row_idx = st.selectbox(
-                "Pick a verse to inspect its individual chart:",
-                options=list(range(len(out_df))),
-                format_func=lambda i: f"Row {out_df.iloc[i]['Row']}: {str(out_df.iloc[i]['Verse'])[:95]}",
-                key="batch_verse_inspector",
-            )
-            sel_row = out_df.iloc[row_idx]
-            sel_probs = {col: float(sel_row[f"Prob_{col}"]) for col in LABEL_COLS if f"Prob_{col}" in out_df.columns}
-            st.caption(
-                f"**Verse:** {sel_row['Verse']}  \n"
-                f"**Mindfulness Index:** `{sel_row['Mindfulness_Index']:.1f} / 100` · "
-                f"**Polarity:** `{sel_row['Polarity']} ({sel_row['VADER_Score']:+.2f})` · "
-                f"**Predicted Labels:** `{sel_row['Predicted_Labels']}`"
-            )
-            d_l, d_r = st.columns([1.2, 1.0])
-            with d_l:
-                st.pyplot(plot_horizontal_bars(sel_probs, batch_thr))
-            with d_r:
-                st.pyplot(plot_radar_chart(sel_probs))
 
 # ==================================================================
 # TAB 2: TRAIN MODELS (BERT / RoBERTa / DeBERTa / SBERT -> `.env`)
@@ -879,9 +1059,9 @@ with tab2:
                 "Run: `pip install -r python_app/requirements.txt`"
             )
         elif dev_info["cuda_available"]:
-            st.success(f"GPU Ready: **{dev_info['gpu_name']}** ({dev_info['vram_gb']} GB VRAM) — RTX 2050 `fp16` mode enabled")
+            st.success(f"GPU Ready: **{dev_info['gpu_name']}** ({dev_info['vram_gb']} GB VRAM) — `auto` mode uses Full GPU Fine-Tuning (`fp16`)")
         else:
-            st.warning("CUDA GPU not detected — training will run on CPU (SBERT takes ~15s; BERT/RoBERTa/DeBERTa take longer on CPU).")
+            st.info("CPU Mode — `auto` automatically uses **Fast CPU Mode** (`frozen_head`: dynamic-padded encoder + MLP head) so BERT, RoBERTa, DeBERTa-v3 & SBERT all finish fast with live ETA!")
 
     with col_ds:
         try:
@@ -914,15 +1094,28 @@ with tab2:
         in_ds_path = c2.text_input("dataset_file_path", value=tr_params["dataset_file_path"])
         in_out_dir = c3.text_input("transformer_models_dir (checkpoints folder)", value=tr_params["transformer_models_dir"])
 
-        d1, d2 = st.columns([1.2, 2.0])
+        d1, d2, d3 = st.columns([1.0, 1.35, 1.45])
         dev_opts = ["auto", "cpu", "cuda"]
         in_device = d1.selectbox(
-            "transformer_device (auto = GPU if available, else CPU)",
+            "transformer_device",
             options=dev_opts,
             index=dev_opts.index(tr_params["transformer_device"]) if tr_params["transformer_device"] in dev_opts else 0,
         )
-        in_hf_cache = d2.text_input(
-            "hf_cache_dir (writable Hugging Face cache folder — overrides read-only system HF_HOME)",
+        mode_opts = ["auto", "frozen_head", "last_2_layers", "full"]
+        mode_labels = {
+            "auto": "auto (CPU-Fast on CPU / Full on GPU)",
+            "frozen_head": "frozen_head (Fast CPU — ~30-60s/model)",
+            "last_2_layers": "last_2_layers (Top 2 Layers + Head)",
+            "full": "full (All Layers — Best on CUDA GPU)",
+        }
+        in_train_mode = d2.selectbox(
+            "transformer_train_mode",
+            options=mode_opts,
+            index=mode_opts.index(tr_params["transformer_train_mode"]) if tr_params["transformer_train_mode"] in mode_opts else 0,
+            format_func=lambda m: mode_labels.get(m, m),
+        )
+        in_hf_cache = d3.text_input(
+            "hf_cache_dir (writable Hugging Face cache folder)",
             value=tr_params["hf_cache_dir"],
         )
 
@@ -987,6 +1180,7 @@ with tab2:
             "dataset_file_path": in_ds_path.strip(),
             "transformer_models_dir": in_out_dir.strip(),
             "transformer_device": in_device,
+            "transformer_train_mode": in_train_mode,
             "hf_cache_dir": in_hf_cache.strip(),
             "train_test_size": f"{in_test_size:.2f}",
             "random_seed": str(int(in_seed)),
@@ -1026,10 +1220,15 @@ with tab2:
                         resume_from_checkpoint=in_resume,
                     )
                     get_cached_transformer.clear()
+                    trained_ok = [k for k in selected_t_keys if k in summary.get("models", {})]
                     st.success(
-                        f"Finished training {len(selected_t_keys)} BERT-family model(s) on {summary['train_size']} train / "
+                        f"Finished training {len(trained_ok)}/{len(selected_t_keys)} BERT-family model(s) "
+                        f"(mode: `{summary.get('train_mode', 'auto')}`) on {summary['train_size']} train / "
                         f"{summary['val_size']} val / {summary['test_size']} test rows! Open **3. Models** to compare them."
                     )
+                    if summary.get("errors"):
+                        for ek, emsg in summary["errors"].items():
+                            st.warning(f"{TRANSFORMER_CATALOG.get(ek, {}).get('display_name', ek)} skipped/failed: {emsg}")
                     quick_rows = [
                         {
                             "Model": summary["models"][k]["model_name"],

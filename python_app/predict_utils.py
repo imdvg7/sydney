@@ -169,7 +169,9 @@ def load_trained_transformer(model_key: str) -> dict:
         build_sbert_mlp_head,
         build_transformer_classifier,
         clear_vram,
+        load_safe_sbert,
         load_safe_tokenizer,
+        load_transformer_weights,
         resolve_torch_device,
         safe_torch_load,
     )
@@ -189,10 +191,7 @@ def load_trained_transformer(model_key: str) -> dict:
     device = resolve_torch_device(get_transformer_params().get("transformer_device", "auto"))
 
     if model_key == "sbert":
-        from sentence_transformers import SentenceTransformer
-
-        sbert_cache = str(ensure_writable_hf_cache() / "sentence_transformers")
-        encoder = SentenceTransformer(meta["checkpoint"], device=str(device), cache_folder=sbert_cache)
+        encoder = load_safe_sbert(meta["checkpoint"], device=device)
         mlp = build_sbert_mlp_head(
             in_dim=int(meta.get("embed_dim", 384)),
             hidden_dim=int(meta.get("hidden_dim", 256)),
@@ -228,8 +227,9 @@ def load_trained_transformer(model_key: str) -> dict:
         dropout_rate=float(meta.get("dropout_rate", 0.1)),
         gradient_checkpointing=False,
         eager_attention=True,
+        head_type=meta.get("head_type", "linear"),
     )
-    model.load_state_dict(safe_torch_load(bundle_dir / "model_state.pt", map_location=device))
+    load_transformer_weights(model, bundle_dir / "model_state.pt", map_location=device)
     model.to(device).eval()
     return {
         "kind": "encoder",
@@ -245,15 +245,16 @@ def _extract_attention_words(model, tokenizer, enc: dict) -> list[tuple[str, flo
     """Extract last-layer [CLS] self-attention scores merged cleanly into whole words."""
     import torch
 
-    with torch.no_grad():
-        out = model(**enc, output_attentions=True)
-
-    attentions = out.get("attentions")
-    if not attentions:
+    try:
+        with torch.inference_mode():
+            out = model(**enc, output_attentions=True)
+        attentions = out.get("attentions")
+        if not attentions:
+            return []
+        last_attn = attentions[-1][0].mean(dim=0)  # (seq_len, seq_len)
+        cls_scores = last_attn[0].float().cpu().numpy()
+    except Exception:
         return []
-
-    last_attn = attentions[-1][0].mean(dim=0)  # (seq_len, seq_len)
-    cls_scores = last_attn[0].float().cpu().numpy()
     tokens = tokenizer.convert_ids_to_tokens(enc["input_ids"][0].cpu().tolist())
     special = set(tokenizer.all_special_tokens)
 
@@ -533,7 +534,11 @@ def list_available_notebook_models() -> list[str]:
 
 def predict_with_notebook_transformer(sentence: str, run_key: str) -> dict:
     import torch
-    from train_transformers import build_transformer_classifier, load_safe_tokenizer, safe_torch_load
+    from train_transformers import (
+        build_transformer_classifier,
+        load_safe_tokenizer,
+        load_transformer_weights,
+    )
 
     bundle_dir = NOTEBOOK_ARTIFACTS_DIR / "saved_models" / run_key
     meta = json.loads((bundle_dir / "bundle_meta.json").read_text(encoding="utf-8"))
@@ -551,8 +556,9 @@ def predict_with_notebook_transformer(sentence: str, run_key: str) -> dict:
         pool_strategy=meta["pool_strategy"],
         dropout_rate=float(meta.get("dropout_rate", 0.1)),
         eager_attention=True,
+        head_type=meta.get("head_type", "linear"),
     )
-    model.load_state_dict(safe_torch_load(bundle_dir / "model_state.pt", map_location=device))
+    load_transformer_weights(model, bundle_dir / "model_state.pt", map_location=device)
     model.to(device).eval()
 
     loaded_bundle = {

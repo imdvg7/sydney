@@ -12,6 +12,10 @@ import re
 import unicodedata
 from pathlib import Path
 
+# Prevent Hugging Face Rust tokenizers + PyTorch OpenMP thread-pool deadlocks on Linux
+os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+
 APP_DIR = Path(__file__).resolve().parent
 REPO_ROOT = APP_DIR.parent
 
@@ -377,12 +381,16 @@ def get_transformer_params() -> dict:
     dev_raw = get_env("transformer_device", "auto").lower()
     if dev_raw not in {"auto", "cpu", "cuda"}:
         dev_raw = "auto"
+    mode_raw = get_env("transformer_train_mode", "auto").lower()
+    if mode_raw not in {"auto", "frozen_head", "last_2_layers", "full"}:
+        mode_raw = "auto"
     return {
         "dataset_file_name": ds_name,
         "dataset_file_path": get_env("dataset_file_path", f"python_app/files/{ds_name}"),
         "transformer_models_dir": get_env("transformer_models_dir", "python_app/saved_transformer_models"),
         "hf_cache_dir": get_env("hf_cache_dir", str(HF_CACHE_DIR)),
         "transformer_device": dev_raw,
+        "transformer_train_mode": mode_raw,
         "random_seed": int(get_env("random_seed", "42")),
         "default_threshold": float(get_env("default_threshold", "0.50")),
         "train_test_size": float(get_env("train_test_size", "0.20")),
